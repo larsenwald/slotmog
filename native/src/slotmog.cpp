@@ -1,6 +1,9 @@
 // slotmog
 //
 // a look is per (character, slot), whatever item is in the slot gets drawn as the look.
+//   world: write the look's template id to GameObjectVisual.RootTemplateId before the visual builder reads it,
+//          put it back when the item leaves the slot
+//   body mask: swap the item's template pointer for the duration of the call
 // client visuals only, real template/stats/tooltip don't change
 #include <windows.h>
 #include <cstdint>
@@ -11,15 +14,32 @@
 #include <unordered_map>
 #include <mutex>
 #include <vector>
+#include <unordered_set>
+#include "MinHook.h"
 
 namespace {
 
 // addresses for 4.1.1.7854485
+#ifdef SLOTMOG_RELEASE
+#define SLOTMOG_FLAVOR "release"
+#else
+#define SLOTMOG_FLAVOR "dev"
+#endif
+// bg3_dx11.exe 4.1.1.7854485
+constexpr DWORD kGameStamp = 0x6afdb17e;
+constexpr DWORD kGameImageSize = 0x65b6000;
+constexpr uintptr_t RVA_SlotMaskCallback = 0x1fb0cf0;  // void(ctx*, uint8 slot, uint64* itemHandle)
 constexpr uintptr_t RVA_GetItemComponent = 0x0793890;  // ecl::Item*(world, handle)
 constexpr uintptr_t RVA_FS_Create        = 0x4195070;  // MainTable::CreateFromString(main, uint32* out, LSStringView*)
 constexpr uintptr_t RVA_FS_IncRef        = 0x4170d20;  // void(uint32 index)
 constexpr uintptr_t RVA_gGlobalStringTable = 0x604c320; // GlobalStringTable*
 constexpr uintptr_t RVA_gGlobalTemplateManager = 0x6048940; // GlobalTemplateManager*
+constexpr uintptr_t RVA_CharVisualBuild  = 0x199b710;  // (out, World**, {HashMap<u8 slot,{item,flags}>}*, ...) world character visuals
+constexpr uintptr_t RVA_ReloadVisualsProc = 0x196d980; // void(ecl::VisualSystem*, World** worldRef) per frame, game thread
+constexpr uintptr_t RVA_GetCharComponent = 0x0702c40;  // ecl::Character*(world, handle)
+constexpr uintptr_t RVA_CharReloadA = 0x1c65da0;       // void(ecl::Character*, bool)
+constexpr uintptr_t RVA_CharReloadB = 0x1c66b00;       // void(ecl::Character*)
+constexpr uintptr_t RVA_CharReloadC = 0x1c66240;       // void(ecl::Character*)
 // ECS. same as what GetComponent<GameObjectVisual> does (0x140b26ef0)
 constexpr uintptr_t RVA_StorageIndexForHandle = 0x4009d30; // u16*(storageContainer+0x50, handle)
 constexpr uintptr_t RVA_ComponentFromStorage  = 0x4006ad0; // void**(world, void** out, handle, StorageRef*, u16 type, size_t size)
@@ -34,9 +54,12 @@ constexpr size_t OFF_StringTableMain = 0xC600;          // GlobalStringTable -> 
 constexpr uint64_t NullHandle = 0xffc0000000000000ull;
 
 uintptr_t g_base = 0;
+std::wstring g_dir;
 FILE* g_log = nullptr;
 std::recursive_mutex g_mx;      // for everything below
 void* volatile g_world = nullptr;  // client EntityWorld (set on the game thread each frame)
+volatile bool g_quit = false;
+HANDLE g_cmdThread = nullptr;
 
 // keyed by character uuid since that survives save/load. handles don't, drop them when the world changes
 // guid = template guid
@@ -48,6 +71,10 @@ std::map<LookKey, Look> g_slots;                        // assigned looks
 struct Applied { SlotKey key; uint32_t origId; uint32_t lookId; };
 std::unordered_map<uint64_t, Applied> g_applied;        // items we touched
 std::map<SlotKey, uint64_t> g_seen;                     // last item per (character, slot)
+
+struct Cmd { std::string op; uint64_t h; std::string args; };
+std::vector<Cmd> g_queue;                  // command reader fills, game thread drains
+std::unordered_set<uint64_t> g_reload;     // full rebuild this frame
 
 void Log(const char* fmt, ...) {
     if (!g_log) return;
@@ -64,7 +91,11 @@ using SlotMaskCallback_t = void(__fastcall*)(void* ctx, uint8_t slot, uint64_t* 
 using GetComponent_t = void*(__fastcall*)(void* world, uint64_t handle);
 using FSCreate_t = uint32_t*(__fastcall*)(void* main, uint32_t* out, LSStringView* sv);
 using FSIncRef_t = void(__fastcall*)(uint32_t);
+using ReloadProc_t = void(__fastcall*)(uint8_t* system, void** worldRef);
+using CharReloadA_t = void(__fastcall*)(void* chr, bool);
+using CharReloadB_t = void(__fastcall*)(void* chr);
 using CharVisualBuild_t = void*(__fastcall*)(void*, void*, void*, void*, void*, void*);
+ReloadProc_t o_ReloadProc = nullptr;
 SlotMaskCallback_t o_SlotMaskCallback = nullptr;
 CharVisualBuild_t o_CharVisualBuild = nullptr;
 
@@ -309,6 +340,181 @@ bool ResolveLookSEH(Look& l) {
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
+// do it now so everything rebuilt this frame matches
+void SyncSlotNowSEH(uint64_t chr, int slot) {
+    __try {
+        auto it = g_seen.find({ chr, slot });
+        if (it != g_seen.end()) SyncItem(it->second);
+        SyncApplied();
+    } __except (EXCEPTION_EXECUTE_HANDLER) { Log("sync slot: exception"); }
 }
 
-BOOL APIENTRY DllMain(HMODULE, DWORD, LPVOID) { return TRUE; }
+void SetSlotLook(uint64_t chr, int slot, std::string const& guid, std::string const& name = {}) {
+    Look l; l.guid = guid; l.name = name; l.resolved = true;
+    Guid g;
+    if (!UuidOf(chr, g)) { Log("slot %d of %016llx: not a character with a uuid", slot, chr); return; }
+    if (!ResolveLookSEH(l)) { Log("slot %d of %016llx: template %s not found", slot, chr, guid.c_str()); return; }
+    g_slots[{ g, slot }] = l;
+    Log("slot %d of %016llx: look %s", slot, chr, guid.c_str());
+    SyncSlotNowSEH(chr, slot);
+    g_reload.insert(chr);
+}
+
+void ClearSlotLook(uint64_t chr, int slot) {
+    Guid g;
+    if (UuidOf(chr, g) && g_slots.erase({ g, slot })) { Log("slot %d of %016llx: look removed", slot, chr); }
+    SyncSlotNowSEH(chr, slot);
+    g_reload.insert(chr);
+}
+
+bool RestoreAllLockedSEH() {
+    __try {
+        for (auto& [h, a] : g_applied) RestoreItem(h, a);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+void RestoreAll() {
+    std::lock_guard<std::recursive_mutex> lk(g_mx);
+    RestoreAllLockedSEH();
+    g_applied.clear();
+}
+
+// same as ReloadVisuals. game thread only
+void ReloadCharacterSEH(uint8_t* system, void** worldRef, uint64_t* h) {
+    __try {
+        void* chr = At<GetComponent_t>(RVA_GetCharComponent)(*worldRef, *h);
+        if (!chr) { Log("reload: %016llx is not a character", *h); return; }
+        At<CharReloadA_t>(RVA_CharReloadA)(chr, true);
+        At<CharReloadB_t>(RVA_CharReloadB)(chr);
+        At<CharReloadB_t>(RVA_CharReloadC)(chr);
+        auto entries = *reinterpret_cast<uint64_t**>(system + 0x18);  // notify listeners
+        int n = *reinterpret_cast<int*>(system + 0x24);
+        for (int i = 0; entries && i < n; i++) {
+            uint64_t* e = entries + 9 * i;
+            using Listener_t = void(__fastcall*)(void*, uint64_t*);
+            (*reinterpret_cast<Listener_t*>(e[0]))(e + 1, h);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { Log("reload: exception"); }
+}
+
+#ifndef SLOTMOG_RELEASE
+// dev commands, %LOCALAPPDATA%\Slotmog\dev_cmd.txt, deleted after reading
+//   slot <char> <slot> <templateGuid>   unslot <char> <slot>   clearall   reload <char>
+DWORD WINAPI CmdThread(LPVOID) {
+    std::wstring path = g_dir + L"\\dev_cmd.txt";
+    while (!g_quit) {
+        Sleep(50);
+        FILE* f = _wfopen(path.c_str(), L"r");
+        if (!f) continue;
+        char line[512];
+        while (fgets(line, sizeof line, f)) {
+            char cmd[32] = {}, rest[256] = {};
+            unsigned long long h = 0;
+            if (sscanf(line, "%31s %llx %255[^\r\n]", cmd, &h, rest) < 1) continue;
+            std::lock_guard<std::recursive_mutex> lk(g_mx);
+            g_queue.push_back({ cmd, h, rest });
+        }
+        fclose(f);
+        DeleteFileW(path.c_str());
+    }
+    return 0;
+}
+#endif
+
+void __fastcall hk_ReloadProc(uint8_t* system, void** worldRef) {
+    o_ReloadProc(system, worldRef);
+    std::vector<uint64_t> rl;
+    {
+        std::lock_guard<std::recursive_mutex> lk(g_mx);
+        if (g_world != *worldRef) {   // new world, all handles are dead
+            Log("client world %p", *worldRef);
+            g_world = *worldRef;
+            g_applied.clear(); g_seen.clear();
+        }
+        if (g_queue.empty() && g_reload.empty()) return;
+#ifndef SLOTMOG_RELEASE
+        std::vector<Cmd> q;
+        q.swap(g_queue);
+        for (auto& c : q) {
+            int slot = -1; char guid[128] = {};
+            sscanf(c.args.c_str(), "%d %127s", &slot, guid);
+            if (c.op == "slot" && slot >= 0 && guid[0]) SetSlotLook(c.h, slot, guid);
+            else if (c.op == "unslot" && slot >= 0) ClearSlotLook(c.h, slot);
+            else if (c.op == "clearall") {
+                std::vector<SlotKey> live;
+                for (auto& [k, item] : g_seen) live.push_back(k);
+                g_slots.clear();
+                for (auto& k : live) { SyncSlotNowSEH(k.first, k.second); g_reload.insert(k.first); }
+            }
+            else if (c.op == "reload") g_reload.insert(c.h);
+            else Log("unknown cmd %s", c.op.c_str());
+        }
+#endif
+        rl.assign(g_reload.begin(), g_reload.end());
+        g_reload.clear();
+    }
+    for (auto h : rl) ReloadCharacterSEH(system, worldRef, &h);
+}
+
+DWORD WINAPI Init(LPVOID) {
+    wchar_t buf[MAX_PATH];
+    GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
+    g_dir = std::wstring(buf) + L"\\Slotmog";
+    CreateDirectoryW(g_dir.c_str(), nullptr);
+    g_log = _wfopen((g_dir + L"\\slotmog.log").c_str(), L"a");
+    g_base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+    Log("---- Slotmog %s loaded, base %p", SLOTMOG_FLAVOR, (void*)g_base);
+    // all of this is for one exact build, stay off on anything else
+    auto dos = reinterpret_cast<IMAGE_DOS_HEADER*>(g_base);
+    auto nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(g_base + dos->e_lfanew);
+    if (nt->FileHeader.TimeDateStamp != kGameStamp || nt->OptionalHeader.SizeOfImage != kGameImageSize) {
+        Log("wrong game build %08lx/%08lx, need %08lx/%08lx (4.1.1.7854485 dx11)",
+            nt->FileHeader.TimeDateStamp, nt->OptionalHeader.SizeOfImage, kGameStamp, kGameImageSize);
+        return 0;
+    }
+    if (MH_Initialize() != MH_OK) { Log("MH_Initialize failed"); return 0; }
+    struct { uintptr_t rva; void* hk; void** orig; const char* name; } hooks[] = {
+        { RVA_SlotMaskCallback, (void*)&hk_SlotMaskCallback, (void**)&o_SlotMaskCallback, "slot mask callback" },
+        { RVA_CharVisualBuild, (void*)&hk_CharVisualBuild, (void**)&o_CharVisualBuild, "character visual builder" },
+        { RVA_ReloadVisualsProc, (void*)&hk_ReloadProc, (void**)&o_ReloadProc, "visual system reload" },
+    };
+    for (auto& m : hooks) {
+        void* tgt = reinterpret_cast<void*>(g_base + m.rva);
+        if (MH_CreateHook(tgt, m.hk, m.orig) != MH_OK) { Log("%s: hook failed", m.name); MH_RemoveHook(MH_ALL_HOOKS); return 0; }
+    }
+    if (MH_EnableHook(MH_ALL_HOOKS) != MH_OK) { Log("enable hooks failed"); return 0; }
+    Log("hooks enabled");
+#ifndef SLOTMOG_RELEASE
+    g_cmdThread = CreateThread(nullptr, 0, CmdThread, nullptr, 0, nullptr);
+#endif
+    return 0;
+}
+
+}
+
+#ifndef SLOTMOG_RELEASE
+// for unloading it while the game runs
+extern "C" __declspec(dllexport) DWORD WINAPI SlotmogShutdown(LPVOID) {
+    g_quit = true;
+    if (g_cmdThread) { WaitForSingleObject(g_cmdThread, 2000); CloseHandle(g_cmdThread); g_cmdThread = nullptr; }
+    MH_DisableHook(MH_ALL_HOOKS);
+    Sleep(200);  // let hooks finish
+    RestoreAll();
+    MH_Uninitialize();
+    Log("---- shutdown complete");
+    return 1;
+}
+#endif
+
+BOOL APIENTRY DllMain(HMODULE mod, DWORD reason, LPVOID) {
+    if (reason == DLL_PROCESS_ATTACH) {
+        DisableThreadLibraryCalls(mod);
+        HANDLE t = CreateThread(nullptr, 0, Init, nullptr, 0, nullptr);
+        if (t) CloseHandle(t);
+    } else if (reason == DLL_PROCESS_DETACH) {
+        Log("---- unloaded");
+        if (g_log) fclose(g_log);
+    }
+    return TRUE;
+}
