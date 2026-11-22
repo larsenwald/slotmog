@@ -15,6 +15,7 @@
 #include <mutex>
 #include <vector>
 #include <unordered_set>
+#include <set>
 #include "MinHook.h"
 
 namespace {
@@ -35,6 +36,7 @@ constexpr uintptr_t RVA_FS_IncRef        = 0x4170d20;  // void(uint32 index)
 constexpr uintptr_t RVA_gGlobalStringTable = 0x604c320; // GlobalStringTable*
 constexpr uintptr_t RVA_gGlobalTemplateManager = 0x6048940; // GlobalTemplateManager*
 constexpr uintptr_t RVA_CharVisualBuild  = 0x199b710;  // (out, World**, {HashMap<u8 slot,{item,flags}>}*, ...) world character visuals
+constexpr uintptr_t RVA_ItemVisualKind = 0x1104750;     // u8(World** , EntityHandle* item): 3 = no drawable item
 constexpr uintptr_t RVA_ReloadVisualsProc = 0x196d980; // void(ecl::VisualSystem*, World** worldRef) per frame, game thread
 constexpr uintptr_t RVA_GetCharComponent = 0x0702c40;  // ecl::Character*(world, handle)
 constexpr uintptr_t RVA_CharReloadA = 0x1c65da0;       // void(ecl::Character*, bool)
@@ -48,6 +50,10 @@ constexpr uintptr_t TID_GameObjectVisual = 0x607e094;   // { FixedString RootTem
 constexpr uintptr_t TID_Wielding         = 0x607e39c;   // { EntityHandle Owner }               size 8
 constexpr uintptr_t TID_InventoryMember  = 0x607e3bc;   // { EntityHandle Inventory; i16 Slot }  size 0x10
 constexpr uintptr_t TID_Uuid             = 0x60514ec;   // { Guid }                             size 0x10
+constexpr uintptr_t TID_Equipable        = 0x607e468;   // { Guid EquipmentType; u8 Slot @0x10 }  size 0x18
+constexpr uintptr_t TID_DisplayName      = 0x607e140;   // { TranslatedString Name; Title }    size 0x20
+constexpr uintptr_t TID_InventoryOwner   = 0x607e3d0;   // { Array<Entity> Inventories; Entity Primary } size 0x18
+constexpr uintptr_t TID_InventoryContainer = 0x607e3c0; // { HashMap<u16, {Entity item; u32}> Items } size 0x40
 constexpr uintptr_t RVA_gTranslatedStringRepository = 0x604c2c0;
 constexpr size_t OFF_ItemTemplate = 0x40;               // ecl::Item -> ItemTemplate*
 constexpr size_t OFF_StringTableMain = 0xC600;          // GlobalStringTable -> Main
@@ -68,6 +74,7 @@ using Guid = std::pair<uint64_t, uint64_t>;             // raw
 using SlotKey = std::pair<uint64_t, int>;               // character handle, slot
 using LookKey = std::pair<Guid, int>;                   // character uuid, slot
 std::map<LookKey, Look> g_slots;                        // assigned looks
+std::set<LookKey> g_hidden;                             // hidden slots
 struct Applied { SlotKey key; uint32_t origId; uint32_t lookId; };
 std::unordered_map<uint64_t, Applied> g_applied;        // items we touched
 std::map<SlotKey, uint64_t> g_seen;                     // last item per (character, slot)
@@ -206,6 +213,41 @@ SlotKey EquippedAt(uint64_t item) {
     return { w[0], *reinterpret_cast<int16_t*>(m + 8) };
 }
 
+// everything they carry incl. bags
+struct CarriedItem { uint64_t item; int slot; int wornIn; uint32_t templateId; std::string name; };
+std::unordered_map<uint64_t, std::string> g_names;   // name cache
+
+uint32_t RealTemplateId(uint64_t item);
+
+void CollectInventory(uint64_t holder, std::vector<CarriedItem>& out, int depth) {
+    auto owner = reinterpret_cast<uint8_t*>(GetComponentRaw(g_world, holder, TID_InventoryOwner, 0x18));
+    if (!owner || depth > 3) return;
+    auto invs = *reinterpret_cast<uint64_t**>(owner);
+    uint32_t ninv = *reinterpret_cast<uint32_t*>(owner + 0xc);
+    for (uint32_t k = 0; invs && k < ninv && k < 16; k++) {
+        auto cont = reinterpret_cast<uint8_t*>(GetComponentRaw(g_world, invs[k], TID_InventoryContainer, 0x40));
+        if (!cont) continue;
+        uint32_t n = *reinterpret_cast<uint32_t*>(cont + 0x2c);
+        auto vals = *reinterpret_cast<uint8_t**>(cont + 0x30);
+        for (uint32_t i = 0; vals && i < n && i < 2048; i++) {
+            uint64_t item = *reinterpret_cast<uint64_t*>(vals + 0x10 * i);
+            CarriedItem c{ item, -1, -1, 0xFFFFFFFF, {} };
+            if (auto eq = reinterpret_cast<uint8_t*>(GetComponentRaw(g_world, item, TID_Equipable, 0x18))) c.slot = eq[0x10];
+            SlotKey at = EquippedAt(item);
+            if (at.second >= 0) c.wornIn = at.second;
+            auto nm = g_names.find(item);
+            if (nm != g_names.end()) c.name = nm->second;
+            else if (c.slot >= 0) {
+                if (auto dn = reinterpret_cast<uint32_t*>(GetComponentRaw(g_world, item, TID_DisplayName, 0x20))) c.name = Translate(dn[0]);
+                g_names[item] = c.name;
+            }
+            c.templateId = RealTemplateId(item);
+            if (c.slot >= 0) out.push_back(std::move(c));
+            CollectInventory(item, out, depth + 1);
+        }
+    }
+}
+
 // don't cache, handles get reused after a load
 bool UuidOf(uint64_t chr, Guid& g) {
     auto u = reinterpret_cast<uint64_t*>(GetComponentRaw(g_world, chr, TID_Uuid, 0x10));
@@ -231,6 +273,14 @@ Look* LookAt(SlotKey key) {
     return l.tmpl ? &l : nullptr;
 }
 
+// needs g_mx
+bool HiddenItem(uint64_t item) {
+    if (g_hidden.empty() || item == NullHandle) return false;
+    SlotKey k = EquippedAt(item);
+    Guid g;
+    return k.second >= 0 && UuidOf(k.first, g) && g_hidden.count({ g, k.second });
+}
+
 Look const* LookForItem(uint64_t item) {
     if (g_slots.empty() || item == NullHandle) return nullptr;
     return LookAt(EquippedAt(item));
@@ -249,6 +299,14 @@ void ApplyItem(uint64_t item, Look const& look, SlotKey key) {
     *rt = look.id;
     g_applied[item] = { key, orig, look.id };
     Log("item %016llx: shows %s (slot %d of %016llx)", item, look.guid.c_str(), key.second, key.first);
+}
+
+// what it was before we touched it. needs g_mx
+uint32_t RealTemplateId(uint64_t item) {
+    auto ap = g_applied.find(item);
+    if (ap != g_applied.end()) return ap->second.origId;
+    uint32_t* rt = GovTemplateId(item);
+    return rt ? *rt : 0xFFFFFFFF;
 }
 
 // needs g_mx
@@ -295,9 +353,28 @@ void SyncSlots(void* slotMap) {
 }
 
 // fix up GameObjectVisual before the builder reads it
+thread_local bool t_inCharBuild = false;
 void* __fastcall hk_CharVisualBuild(void* a, void* b, void* c, void* d, void* e, void* f) {
     if (g_world) SyncSlots(c);
-    return o_CharVisualBuild(a, b, c, d, e, f);
+    t_inCharBuild = true;
+    void* r = o_CharVisualBuild(a, b, c, d, e, f);
+    t_inCharBuild = false;
+    return r;
+}
+
+// hidden slot = say "no drawable item" (3), only while in the visual build
+using ItemVisualKind_t = uint8_t(__fastcall*)(void* worldRef, uint64_t* item);
+ItemVisualKind_t o_ItemVisualKind = nullptr;
+bool HiddenItemSEH(uint64_t item) {
+    __try { return HiddenItem(item); } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+bool HiddenItemLocked(uint64_t item) {
+    std::lock_guard<std::recursive_mutex> lk(g_mx);
+    return HiddenItemSEH(item);
+}
+uint8_t __fastcall hk_ItemVisualKind(void* worldRef, uint64_t* item) {
+    if (t_inCharBuild && g_world && item && HiddenItemLocked(*item)) return 3;
+    return o_ItemVisualKind(worldRef, item);
 }
 
 void* LookTemplateForLockedSEH(uint64_t item) {
@@ -324,6 +401,7 @@ bool MaskSwapped(void* ctx, uint8_t slot, uint64_t* item, void* look) {
 }
 
 void __fastcall hk_SlotMaskCallback(void* ctx, uint8_t slot, uint64_t* item) {
+    if (g_world && HiddenItemLocked(*item)) return;   // hidden, show the body
     void* look = g_world ? LookTemplateForSEH(*item) : nullptr;
     if (look && MaskSwapped(ctx, slot, item, look)) return;
     o_SlotMaskCallback(ctx, slot, item);
@@ -367,6 +445,15 @@ void ClearSlotLook(uint64_t chr, int slot) {
     g_reload.insert(chr);
 }
 
+void SetSlotHidden(uint64_t chr, int slot, bool hide) {
+    Guid g;
+    if (!UuidOf(chr, g)) return;
+    bool changed = hide ? g_hidden.insert({ g, slot }).second : g_hidden.erase({ g, slot }) > 0;
+    if (!changed) return;
+    Log("slot %d of %016llx: %s", slot, chr, hide ? "hidden" : "shown");
+    g_reload.insert(chr);
+}
+
 bool RestoreAllLockedSEH() {
     __try {
         for (auto& [h, a] : g_applied) RestoreItem(h, a);
@@ -398,9 +485,36 @@ void ReloadCharacterSEH(uint8_t* system, void** worldRef, uint64_t* h) {
     } __except (EXCEPTION_EXECUTE_HANDLER) { Log("reload: exception"); }
 }
 
+bool CollectInventorySEH(uint64_t chr, std::vector<CarriedItem>& items) {
+    __try { CollectInventory(chr, items, 0); return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { Log("inventory read: exception"); return false; }
+}
+
+void InvDump(uint64_t chr) {
+    std::vector<CarriedItem> items;
+    CollectInventorySEH(chr, items);
+    Log("inventory of %016llx: %zu equipable items", chr, items.size());
+    for (auto& c : items) { auto t = FsString(c.templateId); Log("  %016llx slot %2d worn %2d tmpl %s  %s", c.item, c.slot, c.wornIn, t ? t : "?", c.name.c_str()); }
+}
+
+void MemSEH(uint64_t addr, int n) {
+    __try {
+        auto q = reinterpret_cast<uint64_t*>(addr);
+        for (int i = 0; i < n; i += 4) Log("  +%03x: %016llx %016llx %016llx %016llx", i * 8, q[i], q[i + 1], q[i + 2], q[i + 3]);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { Log("mem: bad address"); }
+}
+
+void CompsSEH(uint64_t h) {
+    __try {
+        auto k = EquippedAt(h);
+        auto u = reinterpret_cast<uint64_t*>(GetComponentRaw(g_world, h, TID_Uuid, 0x10));
+        Log("comps %016llx: gov %p owner %016llx slot %d uuid %016llx%016llx", h, GovTemplateId(h), k.first, k.second, u ? u[0] : 0, u ? u[1] : 0);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { Log("comps: exception"); }
+}
+
 #ifndef SLOTMOG_RELEASE
 // dev commands, %LOCALAPPDATA%\Slotmog\dev_cmd.txt, deleted after reading
-//   slot <char> <slot> <templateGuid>   unslot <char> <slot>   clearall   reload <char>
+//   slot <char> <slot> <templateGuid>   unslot <char> <slot>   clearall   reload <char>   comps <entity>
 DWORD WINAPI CmdThread(LPVOID) {
     std::wstring path = g_dir + L"\\dev_cmd.txt";
     while (!g_quit) {
@@ -430,7 +544,7 @@ void __fastcall hk_ReloadProc(uint8_t* system, void** worldRef) {
         if (g_world != *worldRef) {   // new world, all handles are dead
             Log("client world %p", *worldRef);
             g_world = *worldRef;
-            g_applied.clear(); g_seen.clear();
+            g_applied.clear(); g_seen.clear(); g_names.clear();
         }
         if (g_queue.empty() && g_reload.empty()) return;
 #ifndef SLOTMOG_RELEASE
@@ -448,6 +562,11 @@ void __fastcall hk_ReloadProc(uint8_t* system, void** worldRef) {
                 for (auto& k : live) { SyncSlotNowSEH(k.first, k.second); g_reload.insert(k.first); }
             }
             else if (c.op == "reload") g_reload.insert(c.h);
+            else if (c.op == "comps") CompsSEH(c.h);
+            else if (c.op == "inv") InvDump(c.h);
+            else if (c.op == "mem") { Log("mem %016llx (base %p):", c.h, (void*)g_base); MemSEH(c.h, slot > 0 ? slot : 0x24); }
+            else if (c.op == "hide" && slot >= 0) SetSlotHidden(c.h, slot, true);
+            else if (c.op == "show" && slot >= 0) SetSlotHidden(c.h, slot, false);
             else Log("unknown cmd %s", c.op.c_str());
         }
 #endif
@@ -478,6 +597,7 @@ DWORD WINAPI Init(LPVOID) {
         { RVA_SlotMaskCallback, (void*)&hk_SlotMaskCallback, (void**)&o_SlotMaskCallback, "slot mask callback" },
         { RVA_CharVisualBuild, (void*)&hk_CharVisualBuild, (void**)&o_CharVisualBuild, "character visual builder" },
         { RVA_ReloadVisualsProc, (void*)&hk_ReloadProc, (void**)&o_ReloadProc, "visual system reload" },
+        { RVA_ItemVisualKind, (void*)&hk_ItemVisualKind, (void**)&o_ItemVisualKind, "item visual kind" },
     };
     for (auto& m : hooks) {
         void* tgt = reinterpret_cast<void*>(g_base + m.rva);
