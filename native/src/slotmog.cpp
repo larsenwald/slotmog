@@ -3,7 +3,7 @@
 // a look is per (character, slot), whatever item is in the slot gets drawn as the look.
 //   world: write the look's template id to GameObjectVisual.RootTemplateId before the visual builder reads it,
 //          put it back when the item leaves the slot
-//   body mask: swap the item's template pointer for the duration of the call
+//   paperdoll + body mask: swap the item's template pointer for the duration of the call
 // client visuals only, real template/stats/tooltip don't change
 #include <windows.h>
 #include <cstdint>
@@ -16,6 +16,7 @@
 #include <vector>
 #include <unordered_set>
 #include <set>
+#include <intrin.h>
 #include "MinHook.h"
 
 namespace {
@@ -35,8 +36,10 @@ constexpr uintptr_t RVA_FS_Create        = 0x4195070;  // MainTable::CreateFromS
 constexpr uintptr_t RVA_FS_IncRef        = 0x4170d20;  // void(uint32 index)
 constexpr uintptr_t RVA_gGlobalStringTable = 0x604c320; // GlobalStringTable*
 constexpr uintptr_t RVA_gGlobalTemplateManager = 0x6048940; // GlobalTemplateManager*
+constexpr uintptr_t RVA_EquipVisualBuild = 0x1fa9490;  // EquipmentVisualRequest*(out, uint8 slot, {handle, world}*, params*, char)  (paperdoll)
 constexpr uintptr_t RVA_CharVisualBuild  = 0x199b710;  // (out, World**, {HashMap<u8 slot,{item,flags}>}*, ...) world character visuals
 constexpr uintptr_t RVA_ItemVisualKind = 0x1104750;     // u8(World** , EntityHandle* item): 3 = no drawable item
+constexpr uintptr_t RVA_PaperdollSlotUpdate = 0x1889200; // void(paperdoll*, x*, u8 slot)
 constexpr uintptr_t RVA_ReloadVisualsProc = 0x196d980; // void(ecl::VisualSystem*, World** worldRef) per frame, game thread
 constexpr uintptr_t RVA_GetCharComponent = 0x0702c40;  // ecl::Character*(world, handle)
 constexpr uintptr_t RVA_CharReloadA = 0x1c65da0;       // void(ecl::Character*, bool)
@@ -55,6 +58,7 @@ constexpr uintptr_t TID_DisplayName      = 0x607e140;   // { TranslatedString Na
 constexpr uintptr_t TID_InventoryOwner   = 0x607e3d0;   // { Array<Entity> Inventories; Entity Primary } size 0x18
 constexpr uintptr_t TID_InventoryContainer = 0x607e3c0; // { HashMap<u16, {Entity item; u32}> Items } size 0x40
 constexpr uintptr_t RVA_gTranslatedStringRepository = 0x604c2c0;
+constexpr uintptr_t TID_Paperdoll        = 0x60548cc;   // ecl::PaperdollComponent { Entity; bool Combat } size 0x10
 constexpr size_t OFF_ItemTemplate = 0x40;               // ecl::Item -> ItemTemplate*
 constexpr size_t OFF_StringTableMain = 0xC600;          // GlobalStringTable -> Main
 constexpr uint64_t NullHandle = 0xffc0000000000000ull;
@@ -82,6 +86,7 @@ std::map<SlotKey, uint64_t> g_seen;                     // last item per (charac
 struct Cmd { std::string op; uint64_t h; std::string args; };
 std::vector<Cmd> g_queue;                  // command reader fills, game thread drains
 std::unordered_set<uint64_t> g_reload;     // full rebuild this frame
+std::map<uint64_t, std::vector<uint8_t>> g_pdSlots;  // paperdoll slots to rebuild
 
 void Log(const char* fmt, ...) {
     if (!g_log) return;
@@ -101,9 +106,24 @@ using FSIncRef_t = void(__fastcall*)(uint32_t);
 using ReloadProc_t = void(__fastcall*)(uint8_t* system, void** worldRef);
 using CharReloadA_t = void(__fastcall*)(void* chr, bool);
 using CharReloadB_t = void(__fastcall*)(void* chr);
+using EquipVisualBuild_t = void*(__fastcall*)(void* out, uint8_t slot, uint64_t* itemRef, void* params, char flag);
 using CharVisualBuild_t = void*(__fastcall*)(void*, void*, void*, void*, void*, void*);
 ReloadProc_t o_ReloadProc = nullptr;
+using PaperdollSlotUpdate_t = void(__fastcall*)(void* pd, uint64_t* ownerRef, uint8_t slot);
+PaperdollSlotUpdate_t o_PaperdollSlotUpdate = nullptr;
+// paperdoll only exists while the panel is open. pd+8 = entity, pd+0x10 = owner. keep the last one we saw
+void* g_pd = nullptr;
+uint64_t g_pdEntity = 0, g_pdOwner = 0;
+void __fastcall hk_PaperdollSlotUpdate(void* pd, uint64_t* ownerRef, uint8_t slot) {
+    auto p = reinterpret_cast<uint64_t*>(pd);
+    if (pd != g_pd || p[1] != g_pdEntity || p[2] != g_pdOwner) {   // new panel or switched character
+        std::lock_guard<std::recursive_mutex> lk(g_mx);
+        g_pd = pd; g_pdEntity = p[1]; g_pdOwner = p[2];
+    }
+    o_PaperdollSlotUpdate(pd, ownerRef, slot);
+}
 SlotMaskCallback_t o_SlotMaskCallback = nullptr;
+EquipVisualBuild_t o_EquipVisualBuild = nullptr;
 CharVisualBuild_t o_CharVisualBuild = nullptr;
 
 // strings/templates
@@ -407,6 +427,30 @@ void __fastcall hk_SlotMaskCallback(void* ctx, uint8_t slot, uint64_t* item) {
     o_SlotMaskCallback(ctx, slot, item);
 }
 
+bool EquipBuildSwapped(void*& ret, void* out, uint8_t slot, uint64_t* ref, void* params, char flag, void* look) {
+    __try {
+        auto* item = reinterpret_cast<uint8_t*>(At<GetComponent_t>(RVA_GetItemComponent)(reinterpret_cast<void*>(ref[1]), ref[0]));
+        if (!item) return false;
+        void** t = reinterpret_cast<void**>(item + OFF_ItemTemplate);
+        void* saved = *t;
+        *t = look;
+        ret = o_EquipVisualBuild(out, slot, ref, params, flag);
+        *t = saved;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { Log("exception in equip visual hook"); return false; }
+}
+
+void* __fastcall hk_EquipVisualBuild(void* out, uint8_t slot, uint64_t* ref, void* params, char flag) {
+    if (ref && g_world && HiddenItemLocked(ref[0])) {   // hidden, build as empty
+        uint64_t empty[2] = { NullHandle, ref[1] };
+        return o_EquipVisualBuild(out, slot, empty, params, flag);
+    }
+    void* look = (ref && g_world) ? LookTemplateForSEH(ref[0]) : nullptr;
+    void* ret = nullptr;
+    if (look && EquipBuildSwapped(ret, out, slot, ref, params, flag, look)) return ret;
+    return o_EquipVisualBuild(out, slot, ref, params, flag);
+}
+
 bool ResolveLookSEH(Look& l) {
     __try {
         l.id = MakeFixedString(l.guid.c_str());
@@ -436,6 +480,7 @@ void SetSlotLook(uint64_t chr, int slot, std::string const& guid, std::string co
     Log("slot %d of %016llx: look %s", slot, chr, guid.c_str());
     SyncSlotNowSEH(chr, slot);
     g_reload.insert(chr);
+    g_pdSlots[chr].push_back((uint8_t)slot);
 }
 
 void ClearSlotLook(uint64_t chr, int slot) {
@@ -443,6 +488,7 @@ void ClearSlotLook(uint64_t chr, int slot) {
     if (UuidOf(chr, g) && g_slots.erase({ g, slot })) { Log("slot %d of %016llx: look removed", slot, chr); }
     SyncSlotNowSEH(chr, slot);
     g_reload.insert(chr);
+    g_pdSlots[chr].push_back((uint8_t)slot);
 }
 
 void SetSlotHidden(uint64_t chr, int slot, bool hide) {
@@ -452,6 +498,7 @@ void SetSlotHidden(uint64_t chr, int slot, bool hide) {
     if (!changed) return;
     Log("slot %d of %016llx: %s", slot, chr, hide ? "hidden" : "shown");
     g_reload.insert(chr);
+    g_pdSlots[chr].push_back((uint8_t)slot);
 }
 
 bool RestoreAllLockedSEH() {
@@ -536,9 +583,34 @@ DWORD WINAPI CmdThread(LPVOID) {
 }
 #endif
 
+// if it's open. game thread
+bool PaperdollAliveSEH(void* pd, uint64_t ent, void* world) {
+    __try { return GetComponentRaw(world, ent, TID_Paperdoll, 0x10) && reinterpret_cast<uint64_t*>(pd)[1] == ent; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+void PaperdollUpdateSEH(void* pd, uint64_t chr, void* world, uint8_t const* slots, size_t n) {
+    __try {
+        // owner context: [0] character, [1] world, [0x16] cached ecl::Character* (if null it's looked up when byte 0xd0 is set)
+        alignas(16) uint64_t ctx[0x20] = {};
+        ctx[0] = chr; ctx[1] = reinterpret_cast<uint64_t>(world);
+        reinterpret_cast<uint8_t*>(ctx)[0xd0] = 1;
+        for (size_t i = 0; i < n; i++) o_PaperdollSlotUpdate(pd, ctx, slots[i]);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { Log("paperdoll refresh: exception"); }
+}
+
+void RefreshPaperdoll(uint64_t chr, void* world, std::vector<uint8_t> const& slots) {
+    void* pd; uint64_t ent, owner;
+    { std::lock_guard<std::recursive_mutex> lk(g_mx); pd = g_pd; ent = g_pdEntity; owner = g_pdOwner; }
+    if (!pd || owner != chr) return;
+    if (!PaperdollAliveSEH(pd, ent, world)) { std::lock_guard<std::recursive_mutex> lk(g_mx); if (g_pd == pd) g_pd = nullptr; return; }
+    PaperdollUpdateSEH(pd, chr, world, slots.data(), slots.size());
+}
+
 void __fastcall hk_ReloadProc(uint8_t* system, void** worldRef) {
     o_ReloadProc(system, worldRef);
     std::vector<uint64_t> rl;
+    std::map<uint64_t, std::vector<uint8_t>> pds;
     {
         std::lock_guard<std::recursive_mutex> lk(g_mx);
         if (g_world != *worldRef) {   // new world, all handles are dead
@@ -559,7 +631,7 @@ void __fastcall hk_ReloadProc(uint8_t* system, void** worldRef) {
                 std::vector<SlotKey> live;
                 for (auto& [k, item] : g_seen) live.push_back(k);
                 g_slots.clear();
-                for (auto& k : live) { SyncSlotNowSEH(k.first, k.second); g_reload.insert(k.first); }
+                for (auto& k : live) { SyncSlotNowSEH(k.first, k.second); g_reload.insert(k.first); g_pdSlots[k.first].push_back((uint8_t)k.second); }
             }
             else if (c.op == "reload") g_reload.insert(c.h);
             else if (c.op == "comps") CompsSEH(c.h);
@@ -572,8 +644,10 @@ void __fastcall hk_ReloadProc(uint8_t* system, void** worldRef) {
 #endif
         rl.assign(g_reload.begin(), g_reload.end());
         g_reload.clear();
+        pds.swap(g_pdSlots);
     }
     for (auto h : rl) ReloadCharacterSEH(system, worldRef, &h);
+    for (auto& [h, slots] : pds) RefreshPaperdoll(h, *worldRef, slots);
 }
 
 DWORD WINAPI Init(LPVOID) {
@@ -595,9 +669,11 @@ DWORD WINAPI Init(LPVOID) {
     if (MH_Initialize() != MH_OK) { Log("MH_Initialize failed"); return 0; }
     struct { uintptr_t rva; void* hk; void** orig; const char* name; } hooks[] = {
         { RVA_SlotMaskCallback, (void*)&hk_SlotMaskCallback, (void**)&o_SlotMaskCallback, "slot mask callback" },
+        { RVA_EquipVisualBuild, (void*)&hk_EquipVisualBuild, (void**)&o_EquipVisualBuild, "paperdoll equipment visual builder" },
         { RVA_CharVisualBuild, (void*)&hk_CharVisualBuild, (void**)&o_CharVisualBuild, "character visual builder" },
         { RVA_ReloadVisualsProc, (void*)&hk_ReloadProc, (void**)&o_ReloadProc, "visual system reload" },
         { RVA_ItemVisualKind, (void*)&hk_ItemVisualKind, (void**)&o_ItemVisualKind, "item visual kind" },
+        { RVA_PaperdollSlotUpdate, (void*)&hk_PaperdollSlotUpdate, (void**)&o_PaperdollSlotUpdate, "paperdoll slot update" },
     };
     for (auto& m : hooks) {
         void* tgt = reinterpret_cast<void*>(g_base + m.rva);
