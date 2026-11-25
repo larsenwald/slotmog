@@ -36,6 +36,53 @@ ImFont* g_body = nullptr;
 ImFont* g_title = nullptr;
 std::atomic<bool> g_wantMouse{ false }, g_wantKeys{ false };
 
+const char* SlotLabel(int s) {
+    switch (s) {
+    case 0: return "Helmet";       case 1: return "Armour";       case 2: return "Cloak";
+    case 3: return "Main hand";    case 4: return "Off hand";     case 5: return "Ranged";
+    case 6: return "Ranged off hand"; case 9: return "Boots";     case 10: return "Gloves";
+    case 17: return "Camp clothes"; case 18: return "Camp shoes";
+    default: return "Slot";
+    }
+}
+
+// what can go on what: same slot, armour <-> camp clothes, boots <-> camp shoes, any melee, any ranged
+bool Fits(int slot, int candSlot) {
+    auto group = [](int s) {
+        switch (s) { case 1: case 17: return 1; case 9: case 18: return 9; case 3: case 4: return 3; case 5: case 6: return 5; default: return s; }
+    };
+    return group(slot) == group(candSlot);
+}
+
+void Style() {
+    ImGuiStyle& st = ImGui::GetStyle();
+    st.WindowRounding = 6; st.FrameRounding = 4; st.ChildRounding = 4; st.PopupRounding = 4; st.ScrollbarRounding = 4;
+    st.WindowPadding = ImVec2(18, 16); st.FramePadding = ImVec2(10, 5); st.ItemSpacing = ImVec2(8, 7);
+    st.WindowBorderSize = 1; st.FrameBorderSize = 0; st.ScrollbarSize = 12;
+    ImVec4* c = st.Colors;
+    const ImVec4 gold(0.83f, 0.69f, 0.42f, 1.f), goldDim(0.55f, 0.45f, 0.27f, 1.f);
+    c[ImGuiCol_Text] = ImVec4(0.90f, 0.86f, 0.78f, 1.f);
+    c[ImGuiCol_TextDisabled] = ImVec4(0.55f, 0.52f, 0.47f, 1.f);
+    c[ImGuiCol_WindowBg] = ImVec4(0.07f, 0.06f, 0.05f, 0.94f);
+    c[ImGuiCol_ChildBg] = ImVec4(0.11f, 0.09f, 0.08f, 0.85f);
+    c[ImGuiCol_PopupBg] = ImVec4(0.09f, 0.08f, 0.07f, 0.97f);
+    c[ImGuiCol_Border] = ImVec4(0.45f, 0.37f, 0.23f, 0.70f);
+    c[ImGuiCol_TitleBg] = c[ImGuiCol_TitleBgCollapsed] = ImVec4(0.10f, 0.08f, 0.06f, 0.95f);
+    c[ImGuiCol_TitleBgActive] = ImVec4(0.16f, 0.12f, 0.08f, 0.98f);
+    c[ImGuiCol_Button] = ImVec4(0.24f, 0.19f, 0.12f, 1.f);
+    c[ImGuiCol_ButtonHovered] = ImVec4(0.38f, 0.29f, 0.16f, 1.f);
+    c[ImGuiCol_ButtonActive] = goldDim;
+    c[ImGuiCol_Header] = ImVec4(0.24f, 0.19f, 0.12f, 1.f);
+    c[ImGuiCol_HeaderHovered] = ImVec4(0.38f, 0.29f, 0.16f, 1.f);
+    c[ImGuiCol_HeaderActive] = goldDim;
+    c[ImGuiCol_FrameBg] = ImVec4(0.14f, 0.12f, 0.10f, 1.f);
+    c[ImGuiCol_FrameBgHovered] = ImVec4(0.20f, 0.16f, 0.12f, 1.f);
+    c[ImGuiCol_ScrollbarBg] = ImVec4(0, 0, 0, 0);
+    c[ImGuiCol_ScrollbarGrab] = ImVec4(0.30f, 0.24f, 0.16f, 1.f);
+    c[ImGuiCol_Separator] = ImVec4(0.45f, 0.37f, 0.23f, 0.45f);
+    c[ImGuiCol_CheckMark] = gold;
+}
+
 bool InitImGui(IDXGISwapChain* sc) {
     DXGI_SWAP_CHAIN_DESC d{};
     if (FAILED(sc->GetDesc(&d)) || FAILED(sc->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(&g_dev)))) return false;
@@ -50,6 +97,7 @@ bool InitImGui(IDXGISwapChain* sc) {
     g_title = io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\georgiab.ttf", 25.f * scale);
     if (!g_body) g_body = io.Fonts->AddFontDefault();
     if (!g_title) g_title = g_body;
+    Style();
     ImGui::GetStyle().ScaleAllSizes(scale);
     ImGui_ImplWin32_Init(g_hwnd);
     ImGui_ImplDX11_Init(g_dev, g_ctx);
@@ -69,11 +117,74 @@ bool InitImGui(IDXGISwapChain* sc) {
     return true;
 }
 
+int g_picking = -1;          // open slot
+uint64_t g_pickingChr = 0;
+
 void Push(Action a) { std::lock_guard<std::mutex> lk(mx); actions.push_back(std::move(a)); }
 
-void Draw(Model const&) {
-    ImGui::Begin("Slotmog");
-    ImGui::TextUnformatted("hello");
+void Draw(Model const& m) {
+    const ImVec4 gold(0.83f, 0.69f, 0.42f, 1.f), muted(0.62f, 0.58f, 0.52f, 1.f);
+    ImGui::SetNextWindowPos(ImVec2(ImGui::GetIO().DisplaySize.x * 0.70f, ImGui::GetIO().DisplaySize.y * 0.12f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(ImGui::GetIO().DisplaySize.x * 0.22f, ImGui::GetIO().DisplaySize.y * 0.70f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowCollapsed(true, ImGuiCond_FirstUseEver);
+    int req;
+    { std::lock_guard<std::mutex> lk(mx); req = pickRequest; pickRequest = -1; }
+    if (req >= 0) { ImGui::SetNextWindowCollapsed(false); ImGui::SetNextWindowFocus(); g_picking = req; g_pickingChr = m.chr; }
+    bool body = ImGui::Begin("Slotmog###slotmog", nullptr, 0);
+    { std::lock_guard<std::mutex> lk(mx); expanded = body; }
+    if (!body) { ImGui::End(); return; }
+    if (m.chr != g_pickingChr) { g_picking = -1; g_pickingChr = m.chr; }
+
+    ImGui::PushFont(g_title);
+    ImGui::TextColored(gold, "%s", m.charName.empty() ? "Appearance" : m.charName.c_str());
+    ImGui::PopFont();
+    ImGui::TextColored(muted, "Choose how each slot looks. Gear and stats stay the same.");
+    ImGui::Separator();
+
+    ImGui::BeginChild("slots", ImVec2(0, 0), ImGuiChildFlags_None);
+    for (auto const& s : m.slots) {
+        ImGui::PushID(s.slot);
+        ImGui::Spacing();
+        ImGui::TextColored(muted, "%s", SlotLabel(s.slot));
+        if (s.hidden) { ImGui::SameLine(); ImGui::TextColored(muted, "  (hidden)"); }
+        if (s.hasLook) {
+            ImGui::TextColored(gold, "%s", s.look.c_str());
+            if (s.hasItem) { ImGui::SameLine(); ImGui::TextColored(muted, "(wearing %s)", s.item.c_str()); }
+        } else {
+            ImGui::TextUnformatted(s.hasItem ? s.item.c_str() : "Empty");
+        }
+        if (s.hasItem) {
+            bool open = g_picking == s.slot;
+            if (ImGui::Button(open ? "Close" : "Change look")) g_picking = open ? -1 : s.slot;
+        } else {
+            ImGui::BeginDisabled(); ImGui::Button("Change look"); ImGui::EndDisabled();
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Equip something in this slot first.");
+        }
+        if (s.hasLook) {
+            ImGui::SameLine();
+            if (ImGui::Button("Remove look")) { Push({ m.chr, s.slot, Action::Clear }); if (g_picking == s.slot) g_picking = -1; }
+        }
+        if (s.canHide) {
+            ImGui::SameLine();
+            if (ImGui::Button(s.hidden ? "Show" : "Hide")) Push({ m.chr, s.slot, s.hidden ? Action::Show : Action::Hide });
+        }
+        if (g_picking == s.slot) {
+            int shown = 0;
+            ImGui::Indent();
+            for (auto const& c : m.cands) {
+                if (!Fits(s.slot, c.slot)) continue;
+                shown++;
+                ImGui::PushID(shown);
+                if (ImGui::Selectable(c.name.empty() ? c.guid.c_str() : c.name.c_str())) { Push({ m.chr, s.slot, Action::Set, c.guid, c.name }); g_picking = -1; }
+                ImGui::PopID();
+            }
+            if (!shown) ImGui::TextColored(muted, "Nothing in this character's bags fits this slot.");
+            ImGui::Unindent();
+        }
+        ImGui::Separator();
+        ImGui::PopID();
+    }
+    ImGui::EndChild();
     ImGui::End();
 }
 
@@ -85,7 +196,6 @@ HRESULT STDMETHODCALLTYPE hk_Present(IDXGISwapChain* sc, UINT sync, UINT flags) 
     if (g_ready) {
         Model m;
         { std::lock_guard<std::mutex> lk(mx); if (model.open) m = model; }
-        m.open = true;   // TODO only while the sheet is open
         if (!m.open) { std::lock_guard<std::mutex> lk(mx); expanded = false; }
         ImGui_ImplDX11_NewFrame();
         ImGui_ImplWin32_NewFrame();
