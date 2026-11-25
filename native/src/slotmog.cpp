@@ -18,6 +18,7 @@
 #include <set>
 #include <intrin.h>
 #include "MinHook.h"
+#include "ui.h"
 
 namespace {
 
@@ -707,6 +708,7 @@ DWORD WINAPI Init(LPVOID) {
         void* tgt = reinterpret_cast<void*>(g_base + m.rva);
         if (MH_CreateHook(tgt, m.hk, m.orig) != MH_OK) { Log("%s: hook failed", m.name); MH_RemoveHook(MH_ALL_HOOKS); return 0; }
     }
+    ui::Install(&Log, g_dir);
     if (MH_EnableHook(MH_ALL_HOOKS) != MH_OK) { Log("enable hooks failed"); return 0; }
     Log("hooks enabled");
     { std::lock_guard<std::recursive_mutex> lk(g_mx); LoadLooks(); }
@@ -725,6 +727,7 @@ extern "C" __declspec(dllexport) DWORD WINAPI SlotmogShutdown(LPVOID) {
     if (g_cmdThread) { WaitForSingleObject(g_cmdThread, 2000); CloseHandle(g_cmdThread); g_cmdThread = nullptr; }
     MH_DisableHook(MH_ALL_HOOKS);
     Sleep(200);  // let hooks finish
+    ui::Shutdown();
     RestoreAll();
     MH_Uninitialize();
     Log("---- shutdown complete");

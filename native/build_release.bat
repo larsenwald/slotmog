@@ -5,7 +5,7 @@ cd /d "%~dp0"
 if not exist out\release mkdir out\release
 cl /nologo /O2 /MT /EHsc /std:c++20 /LD /W3 /DWIN32_LEAN_AND_MEAN /D_CRT_SECURE_NO_WARNINGS /DSLOTMOG_RELEASE ^
   /I third_party\minhook\include /I third_party\imgui ^
-  src\slotmog.cpp src\version_proxy.cpp ^
+  src\slotmog.cpp src\ui.cpp src\version_proxy.cpp ^
   third_party\imgui\imgui.cpp third_party\imgui\imgui_draw.cpp third_party\imgui\imgui_tables.cpp third_party\imgui\imgui_widgets.cpp ^
   third_party\imgui\backends\imgui_impl_dx11.cpp third_party\imgui\backends\imgui_impl_win32.cpp ^
   third_party\minhook\src\buffer.c third_party\minhook\src\hook.c third_party\minhook\src\trampoline.c ^
