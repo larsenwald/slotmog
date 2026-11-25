@@ -77,8 +77,8 @@ struct Look { std::string guid; std::string name; uint32_t id = 0xFFFFFFFF; void
 using Guid = std::pair<uint64_t, uint64_t>;             // raw
 using SlotKey = std::pair<uint64_t, int>;               // character handle, slot
 using LookKey = std::pair<Guid, int>;                   // character uuid, slot
-std::map<LookKey, Look> g_slots;                        // assigned looks
-std::set<LookKey> g_hidden;                             // hidden slots
+std::map<LookKey, Look> g_slots;                        // assigned looks (persisted to looks.txt)
+std::set<LookKey> g_hidden;                             // hidden slots, saved too
 struct Applied { SlotKey key; uint32_t origId; uint32_t lookId; };
 std::unordered_map<uint64_t, Applied> g_applied;        // items we touched
 std::map<SlotKey, uint64_t> g_seen;                     // last item per (character, slot)
@@ -462,6 +462,32 @@ bool ResolveLookSEH(Look& l) {
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
+// %LOCALAPPDATA%\Slotmog\looks.txt, "<uuid hex32> <slot> <template guid>" per line
+void SaveLooks() {
+    std::wstring tmp = g_dir + L"\\looks.tmp", path = g_dir + L"\\looks.txt";
+    FILE* f = _wfopen(tmp.c_str(), L"w");
+    if (!f) { Log("could not write looks"); return; }
+    for (auto& [k, l] : g_slots) fprintf(f, "%016llx%016llx %d %s %s\n", k.first.first, k.first.second, k.second, l.guid.c_str(), l.name.c_str());
+    for (auto& k : g_hidden) fprintf(f, "hide %016llx%016llx %d\n", k.first.first, k.first.second, k.second);
+    fclose(f);
+    MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
+}
+
+void LoadLooks() {
+    FILE* f = _wfopen((g_dir + L"\\looks.txt").c_str(), L"r");
+    if (!f) return;
+    char line[256];
+    while (fgets(line, sizeof line, f)) {
+        unsigned long long a, b; int slot; char guid[128] = {}, name[160] = {};
+        if (sscanf(line, "hide %16llx%16llx %d", &a, &b, &slot) == 3) { g_hidden.insert({ { a, b }, slot }); continue; }
+        if (sscanf(line, "%16llx%16llx %d %127s %159[^\r\n]", &a, &b, &slot, guid, name) < 4) continue;
+        Look l; l.guid = guid; l.name = name;
+        g_slots[{ { a, b }, slot }] = l;
+    }
+    fclose(f);
+    Log("loaded %zu saved looks, %zu hidden slots", g_slots.size(), g_hidden.size());
+}
+
 // do it now so everything rebuilt this frame matches
 void SyncSlotNowSEH(uint64_t chr, int slot) {
     __try {
@@ -477,6 +503,7 @@ void SetSlotLook(uint64_t chr, int slot, std::string const& guid, std::string co
     if (!UuidOf(chr, g)) { Log("slot %d of %016llx: not a character with a uuid", slot, chr); return; }
     if (!ResolveLookSEH(l)) { Log("slot %d of %016llx: template %s not found", slot, chr, guid.c_str()); return; }
     g_slots[{ g, slot }] = l;
+    SaveLooks();
     Log("slot %d of %016llx: look %s", slot, chr, guid.c_str());
     SyncSlotNowSEH(chr, slot);
     g_reload.insert(chr);
@@ -485,7 +512,7 @@ void SetSlotLook(uint64_t chr, int slot, std::string const& guid, std::string co
 
 void ClearSlotLook(uint64_t chr, int slot) {
     Guid g;
-    if (UuidOf(chr, g) && g_slots.erase({ g, slot })) { Log("slot %d of %016llx: look removed", slot, chr); }
+    if (UuidOf(chr, g) && g_slots.erase({ g, slot })) { Log("slot %d of %016llx: look removed", slot, chr); SaveLooks(); }
     SyncSlotNowSEH(chr, slot);
     g_reload.insert(chr);
     g_pdSlots[chr].push_back((uint8_t)slot);
@@ -496,6 +523,7 @@ void SetSlotHidden(uint64_t chr, int slot, bool hide) {
     if (!UuidOf(chr, g)) return;
     bool changed = hide ? g_hidden.insert({ g, slot }).second : g_hidden.erase({ g, slot }) > 0;
     if (!changed) return;
+    SaveLooks();
     Log("slot %d of %016llx: %s", slot, chr, hide ? "hidden" : "shown");
     g_reload.insert(chr);
     g_pdSlots[chr].push_back((uint8_t)slot);
@@ -681,6 +709,7 @@ DWORD WINAPI Init(LPVOID) {
     }
     if (MH_EnableHook(MH_ALL_HOOKS) != MH_OK) { Log("enable hooks failed"); return 0; }
     Log("hooks enabled");
+    { std::lock_guard<std::recursive_mutex> lk(g_mx); LoadLooks(); }
 #ifndef SLOTMOG_RELEASE
     g_cmdThread = CreateThread(nullptr, 0, CmdThread, nullptr, 0, nullptr);
 #endif
