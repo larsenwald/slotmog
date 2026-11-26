@@ -188,6 +188,23 @@ void Draw(Model const& m) {
     ImGui::End();
 }
 
+#ifndef SLOTMOG_RELEASE
+// dev: 30 fps cap so my pc isn't screaming
+void DevFrameCap() {
+    static HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    static LARGE_INTEGER freq = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return f; }();
+    static LONGLONG next = 0;
+    const LONGLONG period = freq.QuadPart / 30;
+    LARGE_INTEGER now; QueryPerformanceCounter(&now);
+    if (next == 0 || now.QuadPart - next > period * 4) next = now.QuadPart;   // first frame or we were stuck
+    next += period;
+    LONGLONG wait = next - now.QuadPart;
+    if (wait <= 0 || !timer) return;
+    LARGE_INTEGER due; due.QuadPart = -(wait * 10000000 / freq.QuadPart);   // relative, 100ns
+    if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(timer, INFINITE);
+}
+#endif
+
 HRESULT STDMETHODCALLTYPE hk_Present(IDXGISwapChain* sc, UINT sync, UINT flags) {
     if (!g_ready && !g_failed) {
         g_ready = InitImGui(sc);
@@ -222,7 +239,11 @@ HRESULT STDMETHODCALLTYPE hk_Present(IDXGISwapChain* sc, UINT sync, UINT flags) 
             bb->Release();
         }
     }
-    return o_Present(sc, sync, flags);
+    HRESULT hr = o_Present(sc, sync, flags);
+#ifndef SLOTMOG_RELEASE
+    DevFrameCap();
+#endif
+    return hr;
 }
 
 }
