@@ -8,3 +8,6 @@ addresses.txt is the flat list of everything that has a name so far.
     python tools/callers.py 141fa9490
 
 needs pefile, capstone, numpy
+
+callers.py and gref.py are written by Claude, I needed something that finds callers without waiting for Ghidra.
+bgdis.py is mine (L).

@@ -1,6 +1,11 @@
 140702c40 GetCharComponent
 140793890 GetItemComponent
 141104750 ItemVisualKind
+1412e41a0 MenuRowCreate
+1412e5240 MenuPopulate
+1412e6420 MenuRowAdd
+141399140 ActionSelectedEventType
+1415acf60 ActionSelected
 1418891b0 PaperdollRefreshAll
 141889200 PaperdollSlotUpdate
 14196d980 ReloadVisualsProc
