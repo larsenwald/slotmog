@@ -40,6 +40,11 @@ constexpr uintptr_t RVA_gGlobalTemplateManager = 0x6048940; // GlobalTemplateMan
 constexpr uintptr_t RVA_EquipVisualBuild = 0x1fa9490;  // EquipmentVisualRequest*(out, uint8 slot, {handle, world}*, params*, char)  (paperdoll)
 constexpr uintptr_t RVA_CharVisualBuild  = 0x199b710;  // (out, World**, {HashMap<u8 slot,{item,flags}>}*, ...) world character visuals
 constexpr uintptr_t RVA_ItemVisualKind = 0x1104750;     // u8(World** , EntityHandle* item): 3 = no drawable item
+constexpr uintptr_t RVA_MenuRowCreate = 0x12e41a0;     // VMTargetAction**(out, int actionId, action record* (0x80), bool enabled)
+constexpr uintptr_t RVA_MenuRowAdd = 0x12e6420;        // void(TargetActions collection*, VMTargetAction*)
+constexpr uintptr_t RVA_MenuPopulate = 0x12e5240;      // gui::CreateVMTargetActionsSystem: fills menus for queued requests
+constexpr uintptr_t RVA_ActionSelected = 0x15acf60;    // handles the "target action selected" event (event+0x10 = ActionId)
+constexpr uintptr_t RVA_ActionSelectedEventType = 0x1399140; // type token of that event: f(0)
 constexpr uintptr_t RVA_PaperdollSlotUpdate = 0x1889200; // void(paperdoll*, x*, u8 slot)
 constexpr uintptr_t RVA_ReloadVisualsProc = 0x196d980; // void(ecl::VisualSystem*, World** worldRef) per frame, game thread
 constexpr uintptr_t RVA_GetCharComponent = 0x0702c40;  // ecl::Character*(world, handle)
@@ -126,6 +131,16 @@ void __fastcall hk_PaperdollSlotUpdate(void* pd, uint64_t* ownerRef, uint8_t slo
 SlotMaskCallback_t o_SlotMaskCallback = nullptr;
 EquipVisualBuild_t o_EquipVisualBuild = nullptr;
 CharVisualBuild_t o_CharVisualBuild = nullptr;
+
+// context menu hooks, the actual code is further down
+using RowCreate_t = void**(__fastcall*)(void** out, int actionId, uint8_t* src, char enabled);
+using RowAdd_t = void(__fastcall*)(void* coll, void* row);
+using MenuPopulate_t = void(__fastcall*)(void* system, void* ctx);
+using ActionSelected_t = void*(__fastcall*)(void* self, void* out, uint64_t* evt);
+RowCreate_t o_RowCreate = nullptr;
+RowAdd_t o_RowAdd = nullptr;
+MenuPopulate_t o_MenuPopulate = nullptr;
+ActionSelected_t o_ActionSelected = nullptr;
 
 // strings/templates
 uint32_t MakeFixedString(const char* s) {
@@ -636,8 +651,186 @@ void RefreshPaperdoll(uint64_t chr, void* world, std::vector<uint8_t> const& slo
     PaperdollUpdateSEH(pd, chr, world, slots.data(), slots.size());
 }
 
+// menu rows
+//
+// remember the collection and item while the game fills the menu, then add our rows with its row builder.
+// ids start at kMenuBase. when one is clicked the game gets -1 and just closes the menu
+constexpr int kMenuBase = 1000;
+enum MenuAction { MA_Change = kMenuBase, MA_Remove, MA_Hide, MA_Show };
+struct MenuBuild { void* coll = nullptr; uint64_t item = NullHandle; uint8_t src[0x80]; bool haveSrc = false; };
+thread_local MenuBuild t_menu;
+struct MenuTarget { uint64_t chr = 0; int slot = -1; };
+MenuTarget g_menuTarget;   // g_mx
+
+void** __fastcall hk_RowCreate(void** out, int actionId, uint8_t* src, char enabled) {
+    if (src) { t_menu.item = *reinterpret_cast<uint64_t*>(src + 0x18); memcpy(t_menu.src, src, 0x80); t_menu.haveSrc = true; }
+    return o_RowCreate(out, actionId, src, enabled);
+}
+
+void __fastcall hk_RowAdd(void* coll, void* row) {
+    t_menu.coll = coll;
+    o_RowAdd(coll, row);
+}
+
+void SetRowHeader(uint8_t* row, const char* text) {   // ls::STDString at +0x48: u32 size, u24 cap + inline flag @+0x4f, data @+0x50
+    size_t n = strlen(text);
+    auto& size = *reinterpret_cast<uint32_t*>(row + 0x48);
+    uint32_t cap = *reinterpret_cast<uint32_t*>(row + 0x4c) & 0xffffff;
+    bool inl = row[0x4f] != 0;
+    char* buf = inl ? reinterpret_cast<char*>(row + 0x50) : *reinterpret_cast<char**>(row + 0x50);
+    if (!buf || n > cap) return;
+    memcpy(buf, text, n + 1);
+    size = (uint32_t)n;
+}
+
+bool AddRowSEH(void* coll, uint8_t* src, int id, const char* text) {
+    __try {
+        void* row = nullptr;
+        o_RowCreate(&row, id, src, 1);
+        if (!row) return false;
+        SetRowHeader(reinterpret_cast<uint8_t*>(row), text);
+        o_RowAdd(coll, row);
+        auto rc = reinterpret_cast<uint8_t*>(row) + 0x10;       // collection has its own ref
+        (*reinterpret_cast<void(__fastcall**)(void*)>(*reinterpret_cast<uint8_t**>(rc) + 0x20))(rc);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { Log("menu: could not add a row"); return false; }
+}
+
+bool IsPanelSlot(int slot);
+
+void AppendSlotRows(MenuBuild const& mb) {
+    SlotKey at; bool hasLook = false, hidden = false;
+    {
+        std::lock_guard<std::recursive_mutex> lk(g_mx);
+        at = EquippedAt(mb.item);
+        if (at.second < 0 || !IsPanelSlot(at.second)) return;
+        Guid g;
+        if (UuidOf(at.first, g)) { hasLook = g_slots.count({ g, at.second }) > 0; hidden = g_hidden.count({ g, at.second }) > 0; }
+        g_menuTarget = { at.first, at.second };
+    }
+    uint8_t src[0x80];
+    memcpy(src, mb.src, sizeof src);
+    AddRowSEH(mb.coll, src, MA_Change, "Change Appearance");
+    if (hasLook) AddRowSEH(mb.coll, src, MA_Remove, "Remove Appearance");
+    if (at.second != 0 && at.second != 16) AddRowSEH(mb.coll, src, hidden ? MA_Show : MA_Hide, hidden ? "Show" : "Hide");
+}
+
+void __fastcall hk_MenuPopulate(void* system, void* ctx) {
+    t_menu = MenuBuild{};
+    o_MenuPopulate(system, ctx);
+    MenuBuild mb = t_menu;
+    t_menu = MenuBuild{};
+    if (mb.coll && mb.haveSrc && mb.item != NullHandle && g_world) AppendSlotRows(mb);
+}
+
+void OnMenuAction(int id);
+
+void* __fastcall hk_ActionSelected(void* self, void* out, uint64_t* evt) {
+    int* idp = nullptr;
+    __try {
+        if (evt) {
+            using TypeOf_t = void*(__fastcall*)(void*);
+            void* type = (*reinterpret_cast<TypeOf_t*>(*reinterpret_cast<uint8_t**>(evt) + 0x10))(evt);
+            if (type == At<void*(__fastcall*)(int)>(RVA_ActionSelectedEventType)(0) && reinterpret_cast<int*>(evt + 2)[0] >= kMenuBase)
+                idp = reinterpret_cast<int*>(evt + 2);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { idp = nullptr; }
+    if (!idp) return o_ActionSelected(self, out, evt);
+    int id = *idp;
+    *idp = -1;                       // no such action
+    void* r = o_ActionSelected(self, out, evt);
+    *idp = id;
+    OnMenuAction(id);
+    return r;
+}
+
+const int kPanelSlots[] = { 0, 2, 1, 10, 9, 17, 18, 3, 4, 5, 6 };
+bool IsPanelSlot(int slot) { for (int s : kPanelSlots) if (s == slot) return true; return false; }
+
+// runs next frame on the game thread
+void OnMenuAction(int id) {
+    MenuTarget t;
+    { std::lock_guard<std::recursive_mutex> lk(g_mx); t = g_menuTarget; }
+    if (t.slot < 0) return;
+    Log("menu: action %d on slot %d of %016llx", id, t.slot, t.chr);
+    std::lock_guard<std::mutex> lk(ui::mx);
+    switch (id) {
+    case MA_Change: ui::pickRequest = t.slot; break;   // opens the appearance list for this slot
+    case MA_Remove: ui::actions.push_back({ t.chr, t.slot, ui::Action::Clear }); break;
+    case MA_Hide: ui::actions.push_back({ t.chr, t.slot, ui::Action::Hide }); break;
+    case MA_Show: ui::actions.push_back({ t.chr, t.slot, ui::Action::Show }); break;
+    }
+}
+
+std::string CharName(uint64_t chr) {
+    auto dn = reinterpret_cast<uint32_t*>(GetComponentRaw(g_world, chr, TID_DisplayName, 0x20));
+    return dn ? Translate(dn[0]) : std::string();
+}
+
+void BuildModel(uint64_t chr, ui::Model& m) {   // needs g_mx
+    m.open = true; m.chr = chr; m.charName = CharName(chr);
+    std::vector<CarriedItem> items;
+    CollectInventorySEH(chr, items);
+    Guid g{};
+    bool hasUuid = UuidOf(chr, g);
+    for (int slot : kPanelSlots) {
+        ui::Slot s; s.slot = slot;
+        s.canHide = slot != 0 && slot != 16;   // these two have a vanilla toggle
+        s.hidden = hasUuid && g_hidden.count({ g, slot });
+        for (auto& c : items) if (c.wornIn == slot) { s.hasItem = true; s.item = c.name; break; }
+        if (hasUuid) {
+            auto it = g_slots.find({ g, slot });
+            if (it != g_slots.end()) {
+                s.hasLook = true; s.look = it->second.name;
+                if (s.look.empty())   // no name, borrow one from a matching item
+                    for (auto& c : items) { auto t = FsString(c.templateId); if (t && it->second.guid == t) { s.look = c.name; break; } }
+                if (s.look.empty()) s.look = "Custom look";
+            }
+        }
+        m.slots.push_back(std::move(s));
+    }
+    std::unordered_set<uint32_t> seenTmpl;
+    for (auto& c : items) {
+        const char* guid = FsString(c.templateId);
+        if (!guid || !seenTmpl.insert(c.templateId).second) continue;
+        m.cands.push_back({ c.slot, guid, c.name });
+    }
+}
+
+bool PanelOpenFor(uint64_t& chr) {
+    void* pd; uint64_t ent;
+    { std::lock_guard<std::recursive_mutex> lk(g_mx); pd = g_pd; ent = g_pdEntity; chr = g_pdOwner; }
+    return pd && PaperdollAliveSEH(pd, ent, g_world);
+}
+
+void UpdatePanel() {
+    std::vector<ui::Action> acts;
+    bool expanded;
+    { std::lock_guard<std::mutex> lk(ui::mx); acts.swap(ui::actions); expanded = ui::expanded; }
+    uint64_t chr = 0;
+    bool open = PanelOpenFor(chr);
+    ui::Model m;
+    {
+        std::lock_guard<std::recursive_mutex> lk(g_mx);
+        for (auto& a : acts) {
+            switch (a.kind) {
+            case ui::Action::Clear: ClearSlotLook(a.chr, a.slot); break;
+            case ui::Action::Set: SetSlotLook(a.chr, a.slot, a.guid, a.name); break;
+            case ui::Action::Hide: SetSlotHidden(a.chr, a.slot, true); break;
+            case ui::Action::Show: SetSlotHidden(a.chr, a.slot, false); break;
+            }
+        }
+        if (open && expanded) BuildModel(chr, m);
+        else m.open = open, m.chr = chr;
+    }
+    std::lock_guard<std::mutex> lk(ui::mx);
+    if (open && expanded) ui::model = std::move(m);
+    else { ui::model.open = open; ui::model.chr = chr; }   // closed, skip
+}
+
 void __fastcall hk_ReloadProc(uint8_t* system, void** worldRef) {
     o_ReloadProc(system, worldRef);
+    if (g_world == *worldRef) UpdatePanel();
     std::vector<uint64_t> rl;
     std::map<uint64_t, std::vector<uint8_t>> pds;
     {
@@ -659,7 +852,7 @@ void __fastcall hk_ReloadProc(uint8_t* system, void** worldRef) {
             else if (c.op == "clearall") {
                 std::vector<SlotKey> live;
                 for (auto& [k, item] : g_seen) live.push_back(k);
-                g_slots.clear();
+                g_slots.clear(); SaveLooks();
                 for (auto& k : live) { SyncSlotNowSEH(k.first, k.second); g_reload.insert(k.first); g_pdSlots[k.first].push_back((uint8_t)k.second); }
             }
             else if (c.op == "reload") g_reload.insert(c.h);
@@ -701,6 +894,10 @@ DWORD WINAPI Init(LPVOID) {
         { RVA_EquipVisualBuild, (void*)&hk_EquipVisualBuild, (void**)&o_EquipVisualBuild, "paperdoll equipment visual builder" },
         { RVA_CharVisualBuild, (void*)&hk_CharVisualBuild, (void**)&o_CharVisualBuild, "character visual builder" },
         { RVA_ReloadVisualsProc, (void*)&hk_ReloadProc, (void**)&o_ReloadProc, "visual system reload" },
+        { RVA_MenuRowCreate, (void*)&hk_RowCreate, (void**)&o_RowCreate, "menu row create" },
+        { RVA_MenuRowAdd, (void*)&hk_RowAdd, (void**)&o_RowAdd, "menu row add" },
+        { RVA_MenuPopulate, (void*)&hk_MenuPopulate, (void**)&o_MenuPopulate, "menu populate" },
+        { RVA_ActionSelected, (void*)&hk_ActionSelected, (void**)&o_ActionSelected, "menu action selected" },
         { RVA_ItemVisualKind, (void*)&hk_ItemVisualKind, (void**)&o_ItemVisualKind, "item visual kind" },
         { RVA_PaperdollSlotUpdate, (void*)&hk_PaperdollSlotUpdate, (void**)&o_PaperdollSlotUpdate, "paperdoll slot update" },
     };
