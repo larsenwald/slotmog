@@ -46,6 +46,7 @@ constexpr uintptr_t RVA_MenuPopulate = 0x12e5240;      // gui::CreateVMTargetAct
 constexpr uintptr_t RVA_ActionSelected = 0x15acf60;    // handles the "target action selected" event (event+0x10 = ActionId)
 constexpr uintptr_t RVA_ActionSelectedEventType = 0x1399140; // type token of that event: f(0)
 constexpr uintptr_t RVA_PaperdollSlotUpdate = 0x1889200; // void(paperdoll*, x*, u8 slot)
+constexpr uintptr_t RVA_PaperdollSlotChanged = 0x1888e70; // void(paperdoll**, {character, u8 slot}*): slot rebuild + body mask
 constexpr uintptr_t RVA_ReloadVisualsProc = 0x196d980; // void(ecl::VisualSystem*, World** worldRef) per frame, game thread
 constexpr uintptr_t RVA_GetCharComponent = 0x0702c40;  // ecl::Character*(world, handle)
 constexpr uintptr_t RVA_CharReloadA = 0x1c65da0;       // void(ecl::Character*, bool)
@@ -410,6 +411,10 @@ bool HiddenItemLocked(uint64_t item) {
 }
 uint8_t __fastcall hk_ItemVisualKind(void* worldRef, uint64_t* item) {
     if (t_inCharBuild && g_world && item && HiddenItemLocked(*item)) return 3;
+#ifndef SLOTMOG_RELEASE
+    if (!t_inCharBuild && g_world && item && HiddenItemLocked(*item))
+        Log("TRACE hidden item %016llx kind asked outside the builder, from %p", *item, (void*)((uintptr_t)_ReturnAddress() - g_base + 0x140000000));
+#endif
     return o_ItemVisualKind(worldRef, item);
 }
 
@@ -658,13 +663,14 @@ bool PaperdollAliveSEH(void* pd, uint64_t ent, void* world) {
     __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
-void PaperdollUpdateSEH(void* pd, uint64_t chr, void* world, uint8_t const* slots, size_t n) {
+// game's own handler, rebuilds slot + body mask
+using PaperdollSlotChanged_t = void(__fastcall*)(void** pdRef, uint64_t* evt);   // evt: {character, u8 slot}
+void PaperdollUpdateSEH(void* pd, uint64_t chr, uint8_t const* slots, size_t n) {
     __try {
-        // owner context: [0] character, [1] world, [0x16] cached ecl::Character* (if null it's looked up when byte 0xd0 is set)
-        alignas(16) uint64_t ctx[0x20] = {};
-        ctx[0] = chr; ctx[1] = reinterpret_cast<uint64_t>(world);
-        reinterpret_cast<uint8_t*>(ctx)[0xd0] = 1;
-        for (size_t i = 0; i < n; i++) o_PaperdollSlotUpdate(pd, ctx, slots[i]);
+        for (size_t i = 0; i < n; i++) {
+            uint64_t evt[2] = { chr, slots[i] };
+            At<PaperdollSlotChanged_t>(RVA_PaperdollSlotChanged)(&pd, evt);
+        }
     } __except (EXCEPTION_EXECUTE_HANDLER) { Log("paperdoll refresh: exception"); }
 }
 
@@ -673,7 +679,7 @@ void RefreshPaperdoll(uint64_t chr, void* world, std::vector<uint8_t> const& slo
     { std::lock_guard<std::recursive_mutex> lk(g_mx); pd = g_pd; ent = g_pdEntity; owner = g_pdOwner; }
     if (!pd || owner != chr) return;
     if (!PaperdollAliveSEH(pd, ent, world)) { std::lock_guard<std::recursive_mutex> lk(g_mx); if (g_pd == pd) g_pd = nullptr; return; }
-    PaperdollUpdateSEH(pd, chr, world, slots.data(), slots.size());
+    PaperdollUpdateSEH(pd, chr, slots.data(), slots.size());
 }
 
 // menu rows
