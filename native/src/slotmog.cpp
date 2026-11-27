@@ -545,6 +545,31 @@ void SetSlotHidden(uint64_t chr, int slot, bool hide) {
     g_pdSlots[chr].push_back((uint8_t)slot);
 }
 
+// presets\<name>.txt, "<slot> <template guid>" per line
+std::wstring PresetPath(const char* name) {
+    std::wstring dir = g_dir + L"\\presets";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    return dir + L"\\" + std::wstring(name, name + strlen(name)) + L".txt";
+}
+
+void SavePreset(uint64_t chr, const char* name) {
+    std::lock_guard<std::recursive_mutex> lk(g_mx);
+    Guid g;
+    if (!UuidOf(chr, g)) return;
+    FILE* f = _wfopen(PresetPath(name).c_str(), L"w");
+    if (!f) { Log("preset %s: can't write", name); return; }
+    for (auto& [k, l] : g_slots) if (k.first == g) fprintf(f, "%d %s\n", k.second, l.guid.c_str());
+    fclose(f);
+}
+
+void LoadPreset(uint64_t chr, const char* name) {
+    FILE* f = _wfopen(PresetPath(name).c_str(), L"r");
+    if (!f) { Log("no preset %s", name); return; }
+    int slot; char guid[128];
+    while (fscanf(f, "%d %127s", &slot, guid) == 2) SetSlotLook(chr, slot, guid);
+    fclose(f);
+}
+
 bool RestoreAllLockedSEH() {
     __try {
         for (auto& [h, a] : g_applied) RestoreItem(h, a);
@@ -849,6 +874,8 @@ void __fastcall hk_ReloadProc(uint8_t* system, void** worldRef) {
             sscanf(c.args.c_str(), "%d %127s", &slot, guid);
             if (c.op == "slot" && slot >= 0 && guid[0]) SetSlotLook(c.h, slot, guid);
             else if (c.op == "unslot" && slot >= 0) ClearSlotLook(c.h, slot);
+            else if (c.op == "psave" && guid[0]) SavePreset(c.h, guid);
+            else if (c.op == "pload" && guid[0]) LoadPreset(c.h, guid);
             else if (c.op == "clearall") {
                 std::vector<SlotKey> live;
                 for (auto& [k, item] : g_seen) live.push_back(k);
