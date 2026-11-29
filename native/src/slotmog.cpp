@@ -19,6 +19,9 @@
 #include <intrin.h>
 #include "MinHook.h"
 #include "ui.h"
+#if defined(SLOTMOG_NOESIS_PROBE) && !defined(SLOTMOG_RELEASE)
+#include "noesis_probe.h"
+#endif
 
 namespace {
 
@@ -891,6 +894,9 @@ void __fastcall hk_ReloadProc(uint8_t* system, void** worldRef) {
             else if (c.op == "reload") g_reload.insert(c.h);
             else if (c.op == "comps") CompsSEH(c.h);
             else if (c.op == "inv") InvDump(c.h);
+#if defined(SLOTMOG_NOESIS_PROBE) && !defined(SLOTMOG_RELEASE)
+            else if (c.op == "noesisprobe") noesis_probe::Arm();
+#endif
             else if (c.op == "mem") { Log("mem %016llx (base %p):", c.h, (void*)g_base); MemSEH(c.h, slot > 0 ? slot : 0x24); }
             else if (c.op == "hide" && slot >= 0) SetSlotHidden(c.h, slot, true);
             else if (c.op == "show" && slot >= 0) SetSlotHidden(c.h, slot, false);
@@ -939,6 +945,9 @@ DWORD WINAPI Init(LPVOID) {
         if (MH_CreateHook(tgt, m.hk, m.orig) != MH_OK) { Log("%s: hook failed", m.name); MH_RemoveHook(MH_ALL_HOOKS); return 0; }
     }
     ui::Install(&Log, g_dir);
+#if defined(SLOTMOG_NOESIS_PROBE) && !defined(SLOTMOG_RELEASE)
+    noesis_probe::Install(g_base, &Log);
+#endif
     if (MH_EnableHook(MH_ALL_HOOKS) != MH_OK) { Log("enable hooks failed"); return 0; }
     Log("hooks enabled");
     { std::lock_guard<std::recursive_mutex> lk(g_mx); LoadLooks(); }
