@@ -60,6 +60,7 @@ constexpr uintptr_t TID_GameObjectVisual = 0x607e094;   // { FixedString RootTem
 constexpr uintptr_t TID_Wielding         = 0x607e39c;   // { EntityHandle Owner }               size 8
 constexpr uintptr_t TID_InventoryMember  = 0x607e3bc;   // { EntityHandle Inventory; i16 Slot }  size 0x10
 constexpr uintptr_t TID_Uuid             = 0x60514ec;   // { Guid }                             size 0x10
+constexpr uintptr_t TID_Weapon           = 0x607e45c;   // eoc::WeaponComponent { RefMap Rolls, VersatileRolls; f32 x2; Functors*; u32 WeaponProperties @0x30 } size 0x50
 constexpr uintptr_t TID_Equipable        = 0x607e468;   // { Guid EquipmentType; u8 Slot @0x10 }  size 0x18
 constexpr uintptr_t TID_DisplayName      = 0x607e140;   // { TranslatedString Name; Title }    size 0x20
 constexpr uintptr_t TID_InventoryOwner   = 0x607e3d0;   // { Array<Entity> Inventories; Entity Primary } size 0x18
@@ -251,7 +252,7 @@ SlotKey EquippedAt(uint64_t item) {
 }
 
 // everything they carry incl. bags
-struct CarriedItem { uint64_t item; int slot; int wornIn; uint32_t templateId; std::string name; };
+struct CarriedItem { uint64_t item; int slot; int wornIn; uint32_t templateId; std::string name; bool weapon = false; uint32_t props = 0; };
 std::unordered_map<uint64_t, std::string> g_names;   // name cache
 
 uint32_t RealTemplateId(uint64_t item);
@@ -270,6 +271,7 @@ void CollectInventory(uint64_t holder, std::vector<CarriedItem>& out, int depth)
             uint64_t item = *reinterpret_cast<uint64_t*>(vals + 0x10 * i);
             CarriedItem c{ item, -1, -1, 0xFFFFFFFF, {} };
             if (auto eq = reinterpret_cast<uint8_t*>(GetComponentRaw(g_world, item, TID_Equipable, 0x18))) c.slot = eq[0x10];
+            if (auto w = reinterpret_cast<uint8_t*>(GetComponentRaw(g_world, item, TID_Weapon, 0x50))) { c.weapon = true; c.props = *reinterpret_cast<uint32_t*>(w + 0x30); }
             SlotKey at = EquippedAt(item);
             if (at.second >= 0) c.wornIn = at.second;
             auto nm = g_names.find(item);
@@ -615,7 +617,7 @@ void InvDump(uint64_t chr) {
     std::vector<CarriedItem> items;
     CollectInventorySEH(chr, items);
     Log("inventory of %016llx: %zu equipable items", chr, items.size());
-    for (auto& c : items) { auto t = FsString(c.templateId); Log("  %016llx slot %2d worn %2d tmpl %s  %s", c.item, c.slot, c.wornIn, t ? t : "?", c.name.c_str()); }
+    for (auto& c : items) { auto t = FsString(c.templateId); Log("  %016llx slot %2d worn %2d wpn %d props %05x tmpl %s  %s", c.item, c.slot, c.wornIn, c.weapon, c.props, t ? t : "?", c.name.c_str()); }
 }
 
 void MemSEH(uint64_t addr, int n) {
@@ -824,7 +826,7 @@ void BuildModel(uint64_t chr, ui::Model& m) {   // needs g_mx
     for (auto& c : items) {
         const char* guid = FsString(c.templateId);
         if (!guid || !seenTmpl.insert(c.templateId).second) continue;
-        m.cands.push_back({ c.slot, guid, c.name });
+        m.cands.push_back({ c.slot, guid, c.name, c.weapon, c.props });
     }
 }
 

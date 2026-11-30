@@ -46,12 +46,24 @@ const char* SlotLabel(int s) {
     }
 }
 
-// what can go on what: same slot, armour <-> camp clothes, boots <-> camp shoes, any melee, any ranged
-bool Fits(int slot, int candSlot) {
+// what can go on what
+//   armour <-> camp clothes, boots <-> camp shoes
+//   main hand: any melee, no shields
+//   off hand: shield or 1H
+//   ranged: any ranged, off hand only hand crossbows
+constexpr uint32_t WF_Twohanded = 0x400;
+bool Fits(int slot, Candidate const& c) {
     auto group = [](int s) {
         switch (s) { case 1: case 17: return 1; case 9: case 18: return 9; case 3: case 4: return 3; case 5: case 6: return 5; default: return s; }
     };
-    return group(slot) == group(candSlot);
+    if (group(slot) != group(c.slot)) return false;
+    bool twoHanded = c.weapon && (c.props & WF_Twohanded);
+    switch (slot) {
+    case 3: return c.weapon;
+    case 4: return !twoHanded;
+    case 6: return c.weapon && !twoHanded;
+    default: return true;
+    }
 }
 
 void Style() {
@@ -172,7 +184,7 @@ void Draw(Model const& m) {
             int shown = 0;
             ImGui::Indent();
             for (auto const& c : m.cands) {
-                if (!Fits(s.slot, c.slot)) continue;
+                if (!Fits(s.slot, c)) continue;
                 shown++;
                 ImGui::PushID(shown);
                 if (ImGui::Selectable(c.name.empty() ? c.guid.c_str() : c.name.c_str())) { Push({ m.chr, s.slot, Action::Set, c.guid, c.name }); g_picking = -1; }
