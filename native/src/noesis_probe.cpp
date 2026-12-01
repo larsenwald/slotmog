@@ -104,7 +104,8 @@ void OnSetDataContext(void* element, void* context)
 {
     auto caller = reinterpret_cast<uintptr_t>(_ReturnAddress());
     setOriginal(element, context);
-    if (context && caller == base + kAfterWidgetSetDataContext && armed.exchange(false))
+    (void)caller;
+    if (context && armed.exchange(false))
         RunDetached(context);
 }
 }
