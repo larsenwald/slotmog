@@ -6,6 +6,7 @@
 //   paperdoll + body mask: swap the item's template pointer for the duration of the call
 // client visuals only, real template/stats/tooltip don't change
 #include <windows.h>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -18,6 +19,7 @@
 #include <set>
 #include <intrin.h>
 #include "MinHook.h"
+#include "empty_slots.h"
 #include "ui.h"
 #if defined(SLOTMOG_NOESIS_PROBE) && !defined(SLOTMOG_RELEASE)
 #include "noesis_probe.h"
@@ -77,7 +79,7 @@ uintptr_t g_base = 0;
 std::wstring g_dir;
 FILE* g_log = nullptr;
 std::recursive_mutex g_mx;      // for everything below
-void* volatile g_world = nullptr;  // client EntityWorld (set on the game thread each frame)
+std::atomic<void*> g_world{ nullptr };  // game thread sets it
 volatile bool g_quit = false;
 HANDLE g_cmdThread = nullptr;
 
@@ -289,21 +291,19 @@ void CollectInventory(uint64_t holder, std::vector<CarriedItem>& out, int depth)
 }
 
 // don't cache, handles get reused after a load
-bool UuidOf(uint64_t chr, Guid& g) {
-    auto u = reinterpret_cast<uint64_t*>(GetComponentRaw(g_world, chr, TID_Uuid, 0x10));
+bool UuidOf(uint64_t chr, Guid& g, void* world) {
+    auto u = reinterpret_cast<uint64_t*>(GetComponentRaw(world, chr, TID_Uuid, 0x10));
     if (!u) return false;
     g = { u[0], u[1] };
     return true;
 }
 
+bool UuidOf(uint64_t chr, Guid& g) { return UuidOf(chr, g, g_world); }
+
 bool ResolveLookSEH(Look& l);
 
-// resolves the template first time. needs g_mx
-Look* LookAt(SlotKey key) {
-    if (g_slots.empty() || key.second < 0) return nullptr;
-    Guid g;
-    if (!UuidOf(key.first, g)) return nullptr;
-    auto it = g_slots.find({ g, key.second });
+Look* LookByUuid(LookKey const& key) {
+    auto it = g_slots.find(key);
     if (it == g_slots.end()) return nullptr;
     Look& l = it->second;
     if (!l.resolved) {
@@ -311,6 +311,41 @@ Look* LookAt(SlotKey key) {
         if (!ResolveLookSEH(l)) Log("look %s: template not found, slot left alone", l.guid.c_str());
     }
     return l.tmpl ? &l : nullptr;
+}
+
+// resolves the template first time. needs g_mx
+Look* LookAt(SlotKey key) {
+    if (g_slots.empty() || key.second < 0) return nullptr;
+    Guid g;
+    if (!UuidOf(key.first, g)) return nullptr;
+    return LookByUuid({ g, key.second });
+}
+
+bool FindEmptySlotLooks(void* world, uint64_t chr, empty_slots::Looks& looks) {
+    std::lock_guard<std::recursive_mutex> lk(g_mx);
+    if (g_slots.empty()) return false;
+    Guid g;
+    if (!UuidOf(chr, g, world)) return false;
+    bool found = false;
+    for (auto it = g_slots.lower_bound({ g, 0 }); it != g_slots.end() && it->first.first == g; ++it) {
+        int slot = it->first.second;
+        if (slot >= empty_slots::SlotCount || g_hidden.count(it->first)) continue;
+        if (!it->second.resolved) LookByUuid(it->first);
+        const uint32_t id = it->second.id;
+        if (id == UINT32_MAX) continue;
+        looks.templates[slot] = FindTemplate(id);
+        found |= looks.templates[slot] != nullptr;
+#ifndef SLOTMOG_RELEASE
+        if (looks.templates[slot] && world == g_world) g_seen.try_emplace({ chr, slot }, NullHandle);
+#endif
+    }
+    return found;
+}
+
+uint8_t GetCampMode(void* world, uint64_t chr) {
+    constexpr uintptr_t TID_ArmorSetState = 0x607e040;
+    auto mode = static_cast<uint8_t*>(GetComponentRaw(world, chr, TID_ArmorSetState, 1));
+    return mode ? *mode : 0;
 }
 
 // needs g_mx
@@ -465,6 +500,11 @@ bool EquipBuildSwapped(void*& ret, void* out, uint8_t slot, uint64_t* ref, void*
 }
 
 void* __fastcall hk_EquipVisualBuild(void* out, uint8_t slot, uint64_t* ref, void* params, char flag) {
+    if (ref && ref[0] == NullHandle) {
+        void* result = o_EquipVisualBuild(out, slot, ref, params, flag);
+        empty_slots::AddPaperdollLook(out, slot, params);
+        return result;
+    }
     if (ref && g_world && HiddenItemLocked(ref[0])) {   // hidden, build as empty
         uint64_t empty[2] = { NullHandle, ref[1] };
         return o_EquipVisualBuild(out, slot, empty, params, flag);
@@ -943,6 +983,11 @@ DWORD WINAPI Init(LPVOID) {
     for (auto& m : hooks) {
         void* tgt = reinterpret_cast<void*>(g_base + m.rva);
         if (MH_CreateHook(tgt, m.hk, m.orig) != MH_OK) { Log("%s: hook failed", m.name); MH_RemoveHook(MH_ALL_HOOKS); return 0; }
+    }
+    if (!empty_slots::Install(g_base, &FindEmptySlotLooks, &GetCampMode)) {
+        Log("empty slots: hook setup failed");
+        MH_RemoveHook(MH_ALL_HOOKS);
+        return 0;
     }
     ui::Install(&Log, g_dir);
 #if defined(SLOTMOG_NOESIS_PROBE) && !defined(SLOTMOG_RELEASE)
