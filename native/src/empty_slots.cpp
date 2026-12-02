@@ -195,6 +195,69 @@ void AddWorldLooks(void* out, void* world, void* input, void* resources, const W
     }
 }
 
+using IterateEquipment = void (*)(void**, uint64_t*, void**);
+IterateEquipment originalIterate;
+
+void AddEmptyMasks(void** world, uint64_t* character, void** functor)
+{
+    auto context = static_cast<void**>(functor[4]);
+    if (!context)
+        return;
+    Looks looks;
+    if (!findLooks(*world, *character, looks))
+        return;
+    uint64_t inventory = NullItem;
+    Game<void (*)(uint64_t*, void**, uint64_t*)>(0x1104480)(&inventory, world, character);
+    void* slots = Game<void* (*)(void*, uint64_t)>(0x0b0dc30)(*world, inventory);
+    for (uint8_t slot = 0; slot < SlotCount; ++slot)
+    {
+        void* itemTemplate = looks.templates[slot];
+        if (!itemTemplate || IsWeaponSlot(slot))
+            continue;
+        auto item = static_cast<uint64_t*>(MapValue<uint16_t>(slots, slot));
+        if (item && IsValid(*item))
+            continue;
+        if (!Game<SlotVisible>(0x4202a40)(*static_cast<uint8_t*>(context[0]), slot,
+                                          *static_cast<uint8_t*>(context[1])))
+            continue;
+        uint32_t flags = *static_cast<uint32_t*>(context[5]);
+        constexpr unsigned maskBits[SlotCount]{7, 8, 9, 32, 32, 32, 32, 32, 5, 10, 4,
+                                               32, 32, 32, 32, 32, 32, 11, 12};
+        if (slot == 0)
+        {
+            if (!*static_cast<uint8_t*>(context[3]))
+                continue;
+            void* settings = *static_cast<void**>(context[4]);
+            if (settings && (Field<uint8_t>(settings, 0xc1) || Field<uint8_t>(settings, 0xc3)) && (flags & (1u << 7)))
+                continue;
+            // let the stock callback see the helmet's hair tags
+            uint64_t empty = NullItem;
+            Game<void (*)(void*, uint8_t, uint64_t*)>(0x1fb0cf0)(functor + 1, slot, &empty);
+        }
+        else if (maskBits[slot] < 32 && (flags & (1u << maskBits[slot])))
+        {
+            continue;
+        }
+        void* root = RootTemplate(itemTemplate);
+        void* equipment = root ? Field<void*>(root, 0x428) : nullptr;
+        if (!equipment || !Game<bool (*)(void*, void*)>(0x1fa9b60)(context[11], *static_cast<void**>(context[12])))
+            continue;
+        struct Body
+        {
+            uint64_t first, second;
+        };
+        Body body = *static_cast<Body*>(context[13]);
+        Game<void (*)(void*, Body*, void*, void*)>(0x1faeea0)(equipment, &body, context[14], context[15]);
+    }
+}
+
+void MaskIterator(void** world, uint64_t* character, void** functor)
+{
+    originalIterate(world, character, functor);
+    if (_ReturnAddress() == Game<void*>(0x1fadc1d) && functor[1] == Game<void*>(0x1fb0cf0))
+        AddEmptyMasks(world, character, functor);
+}
+
 }
 
 bool Install(uintptr_t base, FindLooks lookup, GetCampMode camp)
@@ -203,7 +266,9 @@ bool Install(uintptr_t base, FindLooks lookup, GetCampMode camp)
     findLooks = lookup;
     getCampMode = camp;
     return MH_CreateHook(Game<void*>(0x199b4a0), &CaptureWorldCharacter,
-                         reinterpret_cast<void**>(&originalWorldCharacter)) == MH_OK;
+                         reinterpret_cast<void**>(&originalWorldCharacter)) == MH_OK &&
+           MH_CreateHook(Game<void*>(0x1104620), &MaskIterator,
+                         reinterpret_cast<void**>(&originalIterate)) == MH_OK;
 }
 
 void* BuildWorld(void* out, void** world, void* input, void* resources, void* fallback, void* callbacks,
