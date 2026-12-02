@@ -1,6 +1,8 @@
 #include "empty_slots.h"
 
 #include <cstddef>
+#include <intrin.h>
+#include "MinHook.h"
 
 namespace empty_slots
 {
@@ -22,12 +24,38 @@ T& Field(void* object, size_t offset)
     return *reinterpret_cast<T*>(static_cast<uint8_t*>(object) + offset);
 }
 
+using InitRequest = void* (*)(void*);
 using CopyVisuals = void* (*)(void*, void*);
+using SetFixedString = void (*)(uint32_t*, const uint32_t*);
 using FindEquipment = uint64_t* (*)(uint64_t*, void*, uint64_t*, uint8_t, bool);
 using SlotVisible = bool (*)(uint8_t, uint8_t, uint8_t);
 using ResolveRoot = void* (*)(void*, const uint32_t*);
 using SlotFlags = uint32_t (*)(uint8_t, uint8_t);
 using ApplyColors = void (*)(void*, void*);
+
+struct VisualRequest
+{
+    alignas(8) uint8_t bytes[0x58]{};
+};
+using WorldCharacter = void (*)(void*, void*, void*, void**, void*, uint8_t*);
+WorldCharacter originalWorldCharacter;
+struct WorldContext
+{
+    void* characterTemplate = nullptr;
+    uint8_t bodyFlags = 0;
+};
+thread_local WorldContext* worldContext;
+
+void CaptureWorldCharacter(void* input, void* resources, void* callbacks, void** characterTemplate,
+                           void* scratch, uint8_t* weaponDisplay)
+{
+    originalWorldCharacter(input, resources, callbacks, characterTemplate, scratch, weaponDisplay);
+    if (worldContext && _ReturnAddress() == Game<void*>(0x199b8a8))
+    {
+        worldContext->characterTemplate = *characterTemplate;
+        worldContext->bodyFlags = Field<uint8_t>(input, 0x6c);
+    }
+}
 
 bool IsWeaponSlot(uint8_t slot)
 {
@@ -76,6 +104,97 @@ bool FillVisuals(void* request, void* itemTemplate, const void* body, uint8_t sl
     return true;
 }
 
+template <class Key>
+void* MapValue(void* map, uint8_t slot)
+{
+    if (!map)
+        return nullptr;
+    int size = Field<int>(map, 8);
+    if (size <= 0)
+        return nullptr;
+    int index = Field<int*>(map, 0)[slot % size];
+    auto keys = Field<Key*>(map, 0x20);
+    auto next = Field<int*>(map, 0x10);
+    for (; index >= 0; index = next[index])
+    {
+        if (keys[index] == slot)
+            return Field<uint8_t*>(map, 0x30) + size_t(index) * 0x10;
+    }
+    return nullptr;
+}
+
+struct InsertResult
+{
+    bool inserted;
+    uint32_t index;
+};
+void PutWorldRequest(void* map, uint8_t slot, VisualRequest& request)
+{
+    const int oldSize = Field<int>(map, 0x2c);
+    InsertResult position{};
+    Game<void* (*)(void*, InsertResult*, uint8_t*)>(0x1043a30)(map, &position, &slot);
+    const int capacity = Field<int>(map, 0x28);
+    if (capacity > Field<int>(map, 0x38))
+    {
+        auto begin = Field<VisualRequest*>(map, 0x30);
+        auto end = oldSize ? begin + oldSize : begin;
+        Game<int (*)(void*, int, VisualRequest**, VisualRequest**)>(0x199f020)(
+            &Field<void*>(map, 0x30), capacity, &begin, &end);
+    }
+    auto& entry = Field<VisualRequest*>(map, 0x30)[position.index];
+    if (position.inserted)
+    {
+        entry = {};
+        Game<InitRequest>(0x1991d50)(&entry);
+    }
+    Game<CopyVisuals>(0x198a5f0)(&entry, &request); // move engine arrays
+}
+
+void AddWorldLooks(void* out, void* world, void* input, void* resources, const WorldContext& context)
+{
+    if (!context.characterTemplate || !world || !resources)
+        return;
+    auto owner = Field<uint64_t*>(input, 0x70);
+    uint64_t character = owner ? *owner : Field<uint64_t>(input, 0x80);
+    if (!IsValid(character))
+        return;
+    Looks looks;
+    if (!findLooks(world, character, looks))
+        return;
+    uint8_t camp = getCampMode(world, character);
+    auto slots = Field<void*>(input, 0);
+    for (uint8_t slot = 0; slot < SlotCount; ++slot)
+    {
+        void* itemTemplate = looks.templates[slot];
+        if (!itemTemplate || IsWeaponSlot(slot) || HasItem(world, character, slot))
+            continue;
+        auto item = static_cast<uint64_t*>(MapValue<uint8_t>(slots, slot));
+        if (item && IsValid(*item))
+            continue;
+        if (!Game<SlotVisible>(0x4202a40)(camp, slot, context.bodyFlags))
+            continue;
+
+        VisualRequest request;
+        Game<InitRequest>(0x1991d50)(&request);
+        if (FillVisuals(&request, itemTemplate, &Field<uint64_t>(context.characterTemplate, 0x2d0), slot))
+        {
+            auto resource = Field<uint32_t>(resources, 0);
+            Game<SetFixedString>(0x40f7f90)(&Field<uint32_t>(&request, 0x18), &resource);
+            Field<uint64_t>(&request, 0x20) = character;
+            Field<uint16_t>(&request, 0x50) = 0x1d;
+            uint8_t& visualFlags = Field<uint8_t>(&request, 0x53);
+            visualFlags = (visualFlags & 0xe5) | 2;
+            if (!Field<void*>(input, 0x60))
+                visualFlags |= 0x10;
+            if (slots && (Field<uint8_t>(slots, 0x40) & 1))
+                visualFlags |= 8;
+            Field<uint8_t>(&request, 0x54) = slot;
+            PutWorldRequest(out, slot, request);
+        }
+        Game<void (*)(void*)>(0x05f0aa0)(&request);
+    }
+}
+
 }
 
 bool Install(uintptr_t base, FindLooks lookup, GetCampMode camp)
@@ -83,7 +202,20 @@ bool Install(uintptr_t base, FindLooks lookup, GetCampMode camp)
     imageBase = base;
     findLooks = lookup;
     getCampMode = camp;
-    return true;
+    return MH_CreateHook(Game<void*>(0x199b4a0), &CaptureWorldCharacter,
+                         reinterpret_cast<void**>(&originalWorldCharacter)) == MH_OK;
+}
+
+void* BuildWorld(void* out, void** world, void* input, void* resources, void* fallback, void* callbacks,
+                 void* (*original)(void*, void*, void*, void*, void*, void*))
+{
+    WorldContext context;
+    auto previous = worldContext;
+    worldContext = &context;
+    original(out, world, input, resources, fallback, callbacks);
+    worldContext = previous;
+    AddWorldLooks(out, *world, input, resources, context);
+    return out;
 }
 
 void AddPaperdollLook(void* request, uint8_t slot, void* params)

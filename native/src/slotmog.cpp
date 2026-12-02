@@ -431,9 +431,10 @@ void SyncSlots(void* slotMap) {
 thread_local bool t_inCharBuild = false;
 void* __fastcall hk_CharVisualBuild(void* a, void* b, void* c, void* d, void* e, void* f) {
     if (g_world) SyncSlots(c);
+    const bool wasBuilding = t_inCharBuild;
     t_inCharBuild = true;
-    void* r = o_CharVisualBuild(a, b, c, d, e, f);
-    t_inCharBuild = false;
+    void* r = empty_slots::BuildWorld(a, static_cast<void**>(b), c, d, e, f, o_CharVisualBuild);
+    t_inCharBuild = wasBuilding;
     return r;
 }
 
