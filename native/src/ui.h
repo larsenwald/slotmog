@@ -8,7 +8,7 @@
 namespace ui {
 
 struct Slot { int slot = -1; std::string item; std::string look; bool hasItem = false; bool hasLook = false; bool canHide = false; bool hidden = false; };
-struct Candidate { int slot = -1; std::string guid; std::string name; };
+struct Candidate { int slot = -1; std::string guid; std::string name; bool weapon = false; uint32_t weaponFlags = 0; };
 struct Model {
     bool open = false;          // inventory open
     uint64_t chr = 0;
@@ -22,7 +22,8 @@ extern std::mutex mx;            // guards model, actions, expanded
 extern Model model;
 extern std::vector<Action> actions;
 extern bool expanded;
-extern int pickRequest;           // slot whose appearance list should open (from the context menu), -1 none
+struct PickRequest { uint64_t chr = 0; int slot = -1; };
+extern PickRequest pickRequest;
 
 using LogFn = void (*)(const char*, ...);
 bool Install(LogFn log, std::wstring const& dir);   // MinHook first, caller enables

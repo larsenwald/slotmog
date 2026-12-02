@@ -48,6 +48,7 @@ constexpr uintptr_t RVA_ItemVisualKind = 0x1104750;     // u8(World** , EntityHa
 constexpr uintptr_t RVA_MenuRowCreate = 0x12e41a0;     // VMTargetAction**(out, int actionId, action record* (0x80), bool enabled)
 constexpr uintptr_t RVA_MenuRowAdd = 0x12e6420;        // void(TargetActions collection*, VMTargetAction*)
 constexpr uintptr_t RVA_MenuPopulate = 0x12e5240;      // gui::CreateVMTargetActionsSystem: fills menus for queued requests
+constexpr uintptr_t RVA_ContextMenuOpening = 0x15be090; // ls::ContextMenuFillBehavior's opening delegate
 constexpr uintptr_t RVA_ActionSelected = 0x15acf60;    // handles the "target action selected" event (event+0x10 = ActionId)
 constexpr uintptr_t RVA_ActionSelectedEventType = 0x1399140; // type token of that event: f(0)
 constexpr uintptr_t RVA_PaperdollSlotUpdate = 0x1889200; // void(paperdoll*, x*, u8 slot)
@@ -65,6 +66,7 @@ constexpr uintptr_t TID_GameObjectVisual = 0x607e094;   // { FixedString RootTem
 constexpr uintptr_t TID_Wielding         = 0x607e39c;   // { EntityHandle Owner }               size 8
 constexpr uintptr_t TID_InventoryMember  = 0x607e3bc;   // { EntityHandle Inventory; i16 Slot }  size 0x10
 constexpr uintptr_t TID_Uuid             = 0x60514ec;   // { Guid }                             size 0x10
+constexpr uintptr_t TID_Weapon           = 0x607e45c;   // eoc::WeaponComponent; u32 WeaponProperties @0x30
 constexpr uintptr_t TID_Equipable        = 0x607e468;   // { Guid EquipmentType; u8 Slot @0x10 }  size 0x18
 constexpr uintptr_t TID_DisplayName      = 0x607e140;   // { TranslatedString Name; Title }    size 0x20
 constexpr uintptr_t TID_InventoryOwner   = 0x607e3d0;   // { Array<Entity> Inventories; Entity Primary } size 0x18
@@ -142,10 +144,12 @@ CharVisualBuild_t o_CharVisualBuild = nullptr;
 using RowCreate_t = void**(__fastcall*)(void** out, int actionId, uint8_t* src, char enabled);
 using RowAdd_t = void(__fastcall*)(void* coll, void* row);
 using MenuPopulate_t = void(__fastcall*)(void* system, void* ctx);
+using ContextMenuOpening_t = void(*)(uint8_t* behavior, void* sender, uint8_t* args);
 using ActionSelected_t = void*(__fastcall*)(void* self, void* out, uint64_t* evt);
 RowCreate_t o_RowCreate = nullptr;
 RowAdd_t o_RowAdd = nullptr;
 MenuPopulate_t o_MenuPopulate = nullptr;
+ContextMenuOpening_t o_ContextMenuOpening = nullptr;
 ActionSelected_t o_ActionSelected = nullptr;
 
 // strings/templates
@@ -256,7 +260,14 @@ SlotKey EquippedAt(uint64_t item) {
 }
 
 // everything they carry incl. bags
-struct CarriedItem { uint64_t item; int slot; int wornIn; uint32_t templateId; std::string name; };
+struct CarriedItem {
+    uint64_t item;
+    int slot, wornIn;
+    uint32_t templateId;
+    std::string name;
+    bool weapon = false;
+    uint32_t weaponFlags = 0;
+};
 std::unordered_map<uint64_t, std::string> g_names;   // name cache
 
 uint32_t RealTemplateId(uint64_t item);
@@ -275,6 +286,10 @@ void CollectInventory(uint64_t holder, std::vector<CarriedItem>& out, int depth)
             uint64_t item = *reinterpret_cast<uint64_t*>(vals + 0x10 * i);
             CarriedItem c{ item, -1, -1, 0xFFFFFFFF, {} };
             if (auto eq = reinterpret_cast<uint8_t*>(GetComponentRaw(g_world, item, TID_Equipable, 0x18))) c.slot = eq[0x10];
+            if (auto weapon = static_cast<uint8_t*>(GetComponentRaw(g_world, item, TID_Weapon, 0x50))) {
+                c.weapon = true;
+                c.weaponFlags = *reinterpret_cast<uint32_t*>(weapon + 0x30);
+            }
             SlotKey at = EquippedAt(item);
             if (at.second >= 0) c.wornIn = at.second;
             auto nm = g_names.find(item);
@@ -731,11 +746,12 @@ void RefreshPaperdoll(uint64_t chr, void* world, std::vector<uint8_t> const& slo
 // remember the collection and item while the game fills the menu, then add our rows with its row builder.
 // ids start at kMenuBase. when one is clicked the game gets -1 and just closes the menu
 constexpr int kMenuBase = 1000;
-enum MenuAction { MA_Change = kMenuBase, MA_Remove, MA_Hide, MA_Show };
+enum MenuAction { MA_Change = kMenuBase, MA_Remove, MA_Hide, MA_Show, MA_EmptyChange, MA_EmptyRemove };
 struct MenuBuild { void* coll = nullptr; uint64_t item = NullHandle; uint8_t src[0x80]; bool haveSrc = false; };
 thread_local MenuBuild t_menu;
 struct MenuTarget { uint64_t chr = 0; int slot = -1; };
 MenuTarget g_menuTarget;   // g_mx
+MenuTarget g_emptyMenuTarget;
 
 void** __fastcall hk_RowCreate(void** out, int actionId, uint8_t* src, char enabled) {
     if (src) { t_menu.item = *reinterpret_cast<uint64_t*>(src + 0x18); memcpy(t_menu.src, src, 0x80); t_menu.haveSrc = true; }
@@ -798,6 +814,70 @@ void __fastcall hk_MenuPopulate(void* system, void* ctx) {
     if (mb.coll && mb.haveSrc && mb.item != NullHandle && g_world) AppendSlotRows(mb);
 }
 
+// slot VM is the grid's DataContext, even with no TargetObject
+void* BehaviorProperty(void* behavior, uintptr_t property) {
+    void* token = *At<void**>(property);
+    if (!token) return nullptr;
+    return At<void** (*)(void*, void*, unsigned)>(0x45eeb80)(behavior, token, 8);
+}
+
+bool OpenEmptySlotMenu(uint8_t* behavior, void* sender, uint8_t* args) {
+    if (!g_world || !sender || !args || args[0x10]) return false;
+    auto grid = *reinterpret_cast<void**>(behavior + 0xe0);
+    if (!grid) return false;
+    using Getter = void* (*)(void*);
+    void* data = At<Getter>(0x45aa4d0)(grid);
+    auto slotVm = static_cast<uint8_t*>(At<Getter>(0x13e0230)(data)); // cast to ls.VMEquipmentSlot
+    if (!slotVm) return false;
+    const int slot = slotVm[0x48];
+    const uint64_t character = *reinterpret_cast<uint64_t*>(slotVm + 0x120);
+    if (!IsPanelSlot(slot)) return false;
+    auto target = static_cast<void**>(BehaviorProperty(behavior, 0x5f9daf0)); // TargetObject
+    const int equippedType = *reinterpret_cast<int*>(slotVm + 0x90);
+    const bool empty = equippedType == 0 && target && !*target;
+    const bool twoHandedPlaceholder = equippedType == 2 && (slot == 4 || slot == 6);
+    if (!empty && !twoHandedPlaceholder) return false;
+
+    bool hasLook;
+    {
+        std::lock_guard<std::recursive_mutex> lk(g_mx);
+        Guid guid;
+        if (!UuidOf(character, guid)) return false;
+        hasLook = g_slots.count({ guid, slot }) != 0;
+    }
+
+    auto player = static_cast<uint8_t**>(BehaviorProperty(behavior, 0x5f9db10)); // Player
+    void* popupType = *At<void**>(0x60d1858);                                   // ls.ContextMenu
+    if (!player || !*player || !popupType) return false;
+    void* popup = At<void* (*)(void*, void*)>(0x45d9880)(popupType, sender);
+    if (!popup) return false;
+    void* collection = *player + 0x310;
+    void* items = At<Getter>(0x141e4a0)(collection);
+    auto emptyTranslation = *At<const uint8_t**>(0x604c2b0);
+    if (!items || !emptyTranslation) return false;
+
+    // RowCreate only looks at the string, icon and flags
+    alignas(8) uint8_t src[0x80]{};
+    memcpy(src, emptyTranslation, 8);
+    memcpy(src + 8, emptyTranslation, 8);
+    *reinterpret_cast<uint64_t*>(src + 0x18) = NullHandle;
+    src[0x7a] = 1;
+    At<void (*)(void*)>(0x20f0b00)(collection);
+    if (!AddRowSEH(collection, src, MA_EmptyChange, "Change Appearance")) return false;
+    if (hasLook) AddRowSEH(collection, src, MA_EmptyRemove, "Remove Appearance");
+    {
+        std::lock_guard<std::recursive_mutex> lk(g_mx);
+        g_emptyMenuTarget = { character, slot };
+    }
+    At<void (*)(void*, void*)>(0x4624a40)(popup, items);  // ItemsSource
+    At<void (*)(void*, bool)>(0x138b920)(popup, true);   // IsGeneratedData
+    return true; // let it open
+}
+
+void hk_ContextMenuOpening(uint8_t* behavior, void* sender, uint8_t* args) {
+    if (!OpenEmptySlotMenu(behavior, sender, args)) o_ContextMenuOpening(behavior, sender, args);
+}
+
 void OnMenuAction(int id);
 
 void* __fastcall hk_ActionSelected(void* self, void* out, uint64_t* evt) {
@@ -806,8 +886,10 @@ void* __fastcall hk_ActionSelected(void* self, void* out, uint64_t* evt) {
         if (evt) {
             using TypeOf_t = void*(__fastcall*)(void*);
             void* type = (*reinterpret_cast<TypeOf_t*>(*reinterpret_cast<uint8_t**>(evt) + 0x10))(evt);
-            if (type == At<void*(__fastcall*)(int)>(RVA_ActionSelectedEventType)(0) && reinterpret_cast<int*>(evt + 2)[0] >= kMenuBase)
-                idp = reinterpret_cast<int*>(evt + 2);
+            if (type == At<void*(__fastcall*)(int)>(RVA_ActionSelectedEventType)(0)) {
+                int id = reinterpret_cast<int*>(evt + 2)[0];
+                if (id >= MA_Change && id <= MA_EmptyRemove) idp = reinterpret_cast<int*>(evt + 2);
+            }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) { idp = nullptr; }
     if (!idp) return o_ActionSelected(self, out, evt);
@@ -825,12 +907,17 @@ bool IsPanelSlot(int slot) { for (int s : kPanelSlots) if (s == slot) return tru
 // runs next frame on the game thread
 void OnMenuAction(int id) {
     MenuTarget t;
-    { std::lock_guard<std::recursive_mutex> lk(g_mx); t = g_menuTarget; }
+    {
+        std::lock_guard<std::recursive_mutex> lk(g_mx);
+        t = id == MA_EmptyChange || id == MA_EmptyRemove ? g_emptyMenuTarget : g_menuTarget;
+    }
     if (t.slot < 0) return;
     Log("menu: action %d on slot %d of %016llx", id, t.slot, t.chr);
     std::lock_guard<std::mutex> lk(ui::mx);
     switch (id) {
-    case MA_Change: ui::pickRequest = t.slot; break;   // opens the appearance list for this slot
+    case MA_EmptyChange:
+    case MA_Change: ui::pickRequest = { t.chr, t.slot }; break;
+    case MA_EmptyRemove:
     case MA_Remove: ui::actions.push_back({ t.chr, t.slot, ui::Action::Clear }); break;
     case MA_Hide: ui::actions.push_back({ t.chr, t.slot, ui::Action::Hide }); break;
     case MA_Show: ui::actions.push_back({ t.chr, t.slot, ui::Action::Show }); break;
@@ -868,7 +955,7 @@ void BuildModel(uint64_t chr, ui::Model& m) {   // needs g_mx
     for (auto& c : items) {
         const char* guid = FsString(c.templateId);
         if (!guid || !seenTmpl.insert(c.templateId).second) continue;
-        m.cands.push_back({ c.slot, guid, c.name });
+        m.cands.push_back({ c.slot, guid, c.name, c.weapon, c.weaponFlags });
     }
 }
 
@@ -899,6 +986,7 @@ void UpdatePanel() {
         else m.open = open, m.chr = chr;
     }
     std::lock_guard<std::mutex> lk(ui::mx);
+    if (!open || ui::pickRequest.chr != chr) ui::pickRequest = {};
     if (open && expanded) ui::model = std::move(m);
     else { ui::model.open = open; ui::model.chr = chr; }   // closed, skip
 }
@@ -914,6 +1002,10 @@ void __fastcall hk_ReloadProc(uint8_t* system, void** worldRef) {
             Log("client world %p", *worldRef);
             g_world = *worldRef;
             g_applied.clear(); g_seen.clear(); g_names.clear();
+            g_menuTarget = {}; g_emptyMenuTarget = {};
+            g_reload.clear(); g_pdSlots.clear();
+            std::lock_guard<std::mutex> uiLock(ui::mx);
+            ui::pickRequest = {}; ui::actions.clear();
         }
         if (g_queue.empty() && g_reload.empty()) return;
 #ifndef SLOTMOG_RELEASE
@@ -977,6 +1069,7 @@ DWORD WINAPI Init(LPVOID) {
         { RVA_MenuRowCreate, (void*)&hk_RowCreate, (void**)&o_RowCreate, "menu row create" },
         { RVA_MenuRowAdd, (void*)&hk_RowAdd, (void**)&o_RowAdd, "menu row add" },
         { RVA_MenuPopulate, (void*)&hk_MenuPopulate, (void**)&o_MenuPopulate, "menu populate" },
+        { RVA_ContextMenuOpening, (void*)&hk_ContextMenuOpening, (void**)&o_ContextMenuOpening, "empty slot menu opening" },
         { RVA_ActionSelected, (void*)&hk_ActionSelected, (void**)&o_ActionSelected, "menu action selected" },
         { RVA_ItemVisualKind, (void*)&hk_ItemVisualKind, (void**)&o_ItemVisualKind, "item visual kind" },
         { RVA_PaperdollSlotUpdate, (void*)&hk_PaperdollSlotUpdate, (void**)&o_PaperdollSlotUpdate, "paperdoll slot update" },
