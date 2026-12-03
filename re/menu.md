@@ -11,3 +11,6 @@ click goes to 1415acf60, action id is at event+10. That one gets other events to
 text of a row: STDString at +48
 
 If the id is unknown the game does nothing and closes the menu. We use 1000 and up.
+
+empty slots (N): none of this runs, the menu never even opens. 1415be090 bails out when the slot has no entity. so we
+have to open it ourselves

@@ -18,7 +18,7 @@ std::mutex mx;
 Model model;
 std::vector<Action> actions;
 bool expanded = false;
-int pickRequest = -1;
+PickRequest pickRequest;
 
 namespace {
 
@@ -51,13 +51,13 @@ const char* SlotLabel(int s) {
 //   main hand: any melee, no shields
 //   off hand: shield or 1H
 //   ranged: any ranged, off hand only hand crossbows
-constexpr uint32_t WF_Twohanded = 0x400;
 bool Fits(int slot, Candidate const& c) {
     auto group = [](int s) {
         switch (s) { case 1: case 17: return 1; case 9: case 18: return 9; case 3: case 4: return 3; case 5: case 6: return 5; default: return s; }
     };
     if (group(slot) != group(c.slot)) return false;
-    bool twoHanded = c.weapon && (c.props & WF_Twohanded);
+    constexpr uint32_t TwoHanded = 0x400;
+    bool twoHanded = c.weapon && (c.weaponFlags & TwoHanded);
     switch (slot) {
     case 3: return c.weapon;
     case 4: return !twoHanded;
@@ -139,9 +139,20 @@ void Draw(Model const& m) {
     ImGui::SetNextWindowPos(ImVec2(ImGui::GetIO().DisplaySize.x * 0.70f, ImGui::GetIO().DisplaySize.y * 0.12f), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSize(ImVec2(ImGui::GetIO().DisplaySize.x * 0.22f, ImGui::GetIO().DisplaySize.y * 0.70f), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowCollapsed(true, ImGuiCond_FirstUseEver);
-    int req;
-    { std::lock_guard<std::mutex> lk(mx); req = pickRequest; pickRequest = -1; }
-    if (req >= 0) { ImGui::SetNextWindowCollapsed(false); ImGui::SetNextWindowFocus(); g_picking = req; g_pickingChr = m.chr; }
+    PickRequest req;
+    {
+        std::lock_guard<std::mutex> lk(mx);
+        if (pickRequest.chr == m.chr) {
+            req = pickRequest;
+            pickRequest = {};
+        }
+    }
+    if (req.slot >= 0) {
+        ImGui::SetNextWindowCollapsed(false);
+        ImGui::SetNextWindowFocus();
+        g_picking = req.slot;
+        g_pickingChr = m.chr;
+    }
     bool body = ImGui::Begin("Slotmog###slotmog", nullptr, 0);
     { std::lock_guard<std::mutex> lk(mx); expanded = body; }
     if (!body) { ImGui::End(); return; }
@@ -162,16 +173,12 @@ void Draw(Model const& m) {
         if (s.hasLook) {
             ImGui::TextColored(gold, "%s", s.look.c_str());
             if (s.hasItem) { ImGui::SameLine(); ImGui::TextColored(muted, "(wearing %s)", s.item.c_str()); }
+            else if (s.slot >= 3 && s.slot <= 6) ImGui::TextColored(muted, "Appears when equipped.");
         } else {
             ImGui::TextUnformatted(s.hasItem ? s.item.c_str() : "Empty");
         }
-        if (s.hasItem) {
-            bool open = g_picking == s.slot;
-            if (ImGui::Button(open ? "Close" : "Change look")) g_picking = open ? -1 : s.slot;
-        } else {
-            ImGui::BeginDisabled(); ImGui::Button("Change look"); ImGui::EndDisabled();
-            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Equip something in this slot first.");
-        }
+        bool open = g_picking == s.slot;
+        if (ImGui::Button(open ? "Close" : "Change look")) g_picking = open ? -1 : s.slot;
         if (s.hasLook) {
             ImGui::SameLine();
             if (ImGui::Button("Remove look")) { Push({ m.chr, s.slot, Action::Clear }); if (g_picking == s.slot) g_picking = -1; }
