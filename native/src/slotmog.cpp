@@ -370,17 +370,32 @@ void SyncApplied() {
     for (auto h : items) SyncItem(h);
 }
 
+// slot -1 = all. looks at what's actually equipped, not bags
+void SyncWorn(uint64_t chr, int slot) {
+    std::vector<CarriedItem> worn;
+    CollectInventory(chr, worn, 3);
+    for (auto& c : worn) if (c.wornIn >= 0 && (slot < 0 || c.wornIn == slot)) SyncItem(c.item);
+}
+
 bool SyncLockedSEH(void* slotMap) {
     __try {
         SyncApplied();
         // slotMap: HashMap<u8 slot, {EntityHandle item; flags}> {buckets @0, nbuckets @8, next @0x10, keys @0x20, values @0x30}
         auto m = *reinterpret_cast<uint64_t**>(slotMap);
         int nb = (int)m[1];
+        uint64_t chr = 0;
         for (int slot = 0; nb && slot < 0x13; slot++) {
             for (int idx = reinterpret_cast<int*>(m[0])[slot % nb]; idx >= 0; idx = reinterpret_cast<int*>(m[2])[idx]) {
-                if (reinterpret_cast<uint8_t*>(m[4])[idx] == slot) { SyncItem(*reinterpret_cast<uint64_t*>(m[6] + 0x10 * idx)); break; }
+                if (reinterpret_cast<uint8_t*>(m[4])[idx] == slot) {
+                    uint64_t item = *reinterpret_cast<uint64_t*>(m[6] + 0x10 * idx);
+                    if (!chr) chr = EquippedAt(item).first;
+                    SyncItem(item);
+                    break;
+                }
             }
         }
+        // shields and weapons are often missing from the map so do everything equipped as well
+        if (chr) SyncWorn(chr, -1);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) { Log("sync slots: crashed"); return false; }
 }
@@ -516,6 +531,7 @@ void SyncSlotNowSEH(uint64_t chr, int slot) {
     __try {
         auto it = g_seen.find({ chr, slot });
         if (it != g_seen.end()) SyncItem(it->second);
+        else SyncWorn(chr, slot);
         SyncApplied();
     } __except (EXCEPTION_EXECUTE_HANDLER) { Log("sync slot: exception"); }
 }
