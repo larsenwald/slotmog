@@ -837,40 +837,45 @@ void* BehaviorProperty(void* behavior, uintptr_t property) {
     return At<void** (*)(void*, void*, unsigned)>(0x45eeb80)(behavior, token, 8);
 }
 
-bool OpenEmptySlotMenu(uint8_t* behavior, void* sender, uint8_t* args) {
-    if (!g_world || !sender || !args || args[0x10]) return false;
+#ifndef SLOTMOG_RELEASE
+#define EMPTY_FAIL(n) do { Log("TRACE empty menu: no (%d)", n); return false; } while (0)
+#else
+#define EMPTY_FAIL(n) return false
+#endif
+bool OpenEmptySlotMenuImpl(uint8_t* behavior, void* sender, uint8_t* args) {
+    if (!g_world || !sender || !args || args[0x10]) EMPTY_FAIL(1);
     auto grid = *reinterpret_cast<void**>(behavior + 0xe0);
-    if (!grid) return false;
+    if (!grid) EMPTY_FAIL(2);
     using Getter = void* (*)(void*);
     void* data = At<Getter>(0x45aa4d0)(grid);
     auto slotVm = static_cast<uint8_t*>(At<Getter>(0x13e0230)(data)); // cast to ls.VMEquipmentSlot
-    if (!slotVm) return false;
+    if (!slotVm) EMPTY_FAIL(3);
     const int slot = slotVm[0x48];
     const uint64_t character = *reinterpret_cast<uint64_t*>(slotVm + 0x120);
-    if (!IsPanelSlot(slot)) return false;
+    if (!IsPanelSlot(slot)) EMPTY_FAIL(4);
     auto target = static_cast<void**>(BehaviorProperty(behavior, 0x5f9daf0)); // TargetObject
     const int equippedType = *reinterpret_cast<int*>(slotVm + 0x90);
     const bool empty = equippedType == 0 && target && !*target;
     const bool twoHandedPlaceholder = equippedType == 2 && (slot == 4 || slot == 6);
-    if (!empty && !twoHandedPlaceholder) return false;
+    if (!empty && !twoHandedPlaceholder) EMPTY_FAIL(5);
 
     bool hasLook;
     {
         std::lock_guard<std::recursive_mutex> lk(g_mx);
         Guid guid;
-        if (!UuidOf(character, guid)) return false;
+        if (!UuidOf(character, guid)) EMPTY_FAIL(6);
         hasLook = g_slots.count({ guid, slot }) != 0;
     }
 
     auto player = static_cast<uint8_t**>(BehaviorProperty(behavior, 0x5f9db10)); // Player
     void* popupType = *At<void**>(0x60d1858);                                   // ls.ContextMenu
-    if (!player || !*player || !popupType) return false;
+    if (!player || !*player || !popupType) EMPTY_FAIL(7);
     void* popup = At<void* (*)(void*, void*)>(0x45d9880)(popupType, sender);
-    if (!popup) return false;
+    if (!popup) EMPTY_FAIL(8);
     void* collection = *player + 0x310;
     void* items = At<Getter>(0x141e4a0)(collection);
     auto emptyTranslation = *At<const uint8_t**>(0x604c2b0);
-    if (!items || !emptyTranslation) return false;
+    if (!items || !emptyTranslation) EMPTY_FAIL(9);
 
     // RowCreate only looks at the string, icon and flags
     alignas(8) uint8_t src[0x80]{};
@@ -879,7 +884,7 @@ bool OpenEmptySlotMenu(uint8_t* behavior, void* sender, uint8_t* args) {
     *reinterpret_cast<uint64_t*>(src + 0x18) = NullHandle;
     src[0x7a] = 1;
     At<void (*)(void*)>(0x20f0b00)(collection);
-    if (!AddRowSEH(collection, src, MA_EmptyChange, "Change Appearance")) return false;
+    if (!AddRowSEH(collection, src, MA_EmptyChange, "Change Appearance")) EMPTY_FAIL(10);
     if (hasLook) AddRowSEH(collection, src, MA_EmptyRemove, "Remove Appearance");
     {
         std::lock_guard<std::recursive_mutex> lk(g_mx);
@@ -888,6 +893,11 @@ bool OpenEmptySlotMenu(uint8_t* behavior, void* sender, uint8_t* args) {
     At<void (*)(void*, void*)>(0x4624a40)(popup, items);  // ItemsSource
     At<void (*)(void*, bool)>(0x138b920)(popup, true);   // IsGeneratedData
     return true; // let it open
+}
+
+bool OpenEmptySlotMenu(uint8_t* behavior, void* sender, uint8_t* args) {
+    __try { return OpenEmptySlotMenuImpl(behavior, sender, args); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { Log("empty slot menu: exception"); return false; }
 }
 
 void hk_ContextMenuOpening(uint8_t* behavior, void* sender, uint8_t* args) {
