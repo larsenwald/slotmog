@@ -20,6 +20,7 @@
 #include <intrin.h>
 #include "MinHook.h"
 #include "empty_slots.h"
+#include "save_looks.h"
 #include "ui.h"
 #if defined(SLOTMOG_NOESIS_PROBE) && !defined(SLOTMOG_RELEASE)
 #include "noesis_probe.h"
@@ -1111,6 +1112,7 @@ DWORD WINAPI Init(LPVOID) {
         MH_RemoveHook(MH_ALL_HOOKS);
         return 0;
     }
+    if (!save_looks::Install(g_base, &Log)) Log("save hooks failed");
     ui::Install(&Log, g_dir);
 #if defined(SLOTMOG_NOESIS_PROBE) && !defined(SLOTMOG_RELEASE)
     noesis_probe::Install(g_base, &Log);
