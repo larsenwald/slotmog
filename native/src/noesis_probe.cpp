@@ -159,6 +159,9 @@ void* InventoryGrid(void* contentRoot)
     for (int i = 0; i < count; ++i)
     {
         void* child = ChildAt(children, i);
+        log("noesisvisible: root child %d/%d type %s panel %p column %p", i, count, TypeName(child),
+            child ? At<FindName>(kFindName)(child, "CharacterPanelContents") : nullptr,
+            child ? At<FindName>(kFindName)(child, "InventoryColumn") : nullptr);
         if (std::strcmp(TypeName(child), "ls.UIWidget") == 0 &&
             At<FindName>(kFindName)(child, "CharacterPanelContents"))
         {
@@ -220,6 +223,7 @@ void OnUpdateWidgets(uint8_t* manager)
     auto layerOwner = *reinterpret_cast<uint8_t**>(manager + 0xe0);
     auto windowManager = layerOwner ? *reinterpret_cast<uint8_t**>(layerOwner + 0x60) : nullptr;
     auto contentRoot = windowManager ? *reinterpret_cast<void**>(windowManager + 0x2e8) : nullptr;
+    log("noesisvisible: layerOwner %p windowManager %p contentRoot %p (%s)", layerOwner, windowManager, contentRoot, contentRoot ? TypeName(contentRoot) : "-");
     void* inventory = contentRoot ? InventoryGrid(contentRoot) : nullptr;
     if (inventory)
     {
