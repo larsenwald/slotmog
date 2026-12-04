@@ -1045,6 +1045,8 @@ void __fastcall hk_ReloadProc(uint8_t* system, void** worldRef) {
             else if (c.op == "inv") InvDump(c.h);
 #if defined(SLOTMOG_NOESIS_PROBE) && !defined(SLOTMOG_RELEASE)
             else if (c.op == "noesisprobe") noesis_probe::Arm();
+            else if (c.op == "noesisvisible") noesis_probe::RequestVisible(true);
+            else if (c.op == "noesishide") noesis_probe::RequestVisible(false);
 #endif
             else if (c.op == "mem") { Log("mem %016llx (base %p):", c.h, (void*)g_base); MemSEH(c.h, slot > 0 ? slot : 0x24); }
             else if (c.op == "hide" && slot >= 0) SetSlotHidden(c.h, slot, true);

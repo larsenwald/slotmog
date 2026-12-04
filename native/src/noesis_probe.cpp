@@ -3,7 +3,6 @@
 #include "MinHook.h"
 #include <atomic>
 #include <cstring>
-#include <intrin.h>
 #include <windows.h>
 
 namespace noesis_probe
@@ -14,10 +13,15 @@ namespace
 constexpr uintptr_t kParseXaml = 0x45c3cc0;
 constexpr uintptr_t kSetDataContext = 0x45aa500;
 constexpr uintptr_t kGetDataContext = 0x45aa4d0;
-constexpr uintptr_t kAfterWidgetSetDataContext = 0x20ef38b;
 constexpr uintptr_t kFindName = 0x45ac330;
 constexpr uintptr_t kGetItemsSource = 0x4624a10;
 constexpr uintptr_t kGetTypeName = 0x45d8230;
+constexpr uintptr_t kUpdateWidgets = 0x20e86e0;
+constexpr uintptr_t kGetChildren = 0x45bfea0;
+constexpr uintptr_t kCollectionCount = 0x45c2c70;
+constexpr uintptr_t kCollectionGet = 0x45c2a60;
+constexpr uintptr_t kCollectionAdd = 0x45c2d10;
+constexpr uintptr_t kCollectionRemove = 0x45c2d80;
 
 constexpr char kXaml[] = R"xaml(<ls:UIWidget
   xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
@@ -32,13 +36,37 @@ constexpr char kXaml[] = R"xaml(<ls:UIWidget
   </Grid>
 </ls:UIWidget>)xaml";
 
+constexpr char kVisibleXaml[] = R"xaml(<ls:UIWidget
+  xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+  xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+  xmlns:ls="clr-namespace:ls;assembly=Code"
+  HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,36,24,0"
+  Focusable="False" IsHitTestVisible="False" Panel.ZIndex="100">
+  <Border x:Name="SlotmogVisibleProbeMarker" BorderThickness="1"
+          Background="#EE15111B" BorderBrush="#FFD4AA68" Padding="24,12">
+    <TextBlock Text="Slotmog native UI probe" Foreground="#FFF4DFB7" FontSize="24"/>
+  </Border>
+</ls:UIWidget>)xaml";
+
 using SetContext = void (*)(void*, void*);
 using Getter = void* (*)(void*);
+using FindName = void* (*)(void*, const char*);
+using Parse = void** (*)(void**, const char*);
+using UpdateWidgets = void (*)(uint8_t*);
 uintptr_t base;
 ui::LogFn log;
 SetContext setOriginal;
+UpdateWidgets updateOriginal;
 bool installed;
+bool visibleInstalled;
 std::atomic<bool> armed{false};
+enum class Request
+{
+    None,
+    Show,
+    Hide
+};
+std::atomic<Request> visibleRequest{Request::None};
 
 template <typename T>
 T At(uintptr_t rva)
@@ -56,9 +84,18 @@ const char* TypeName(void* component)
     return name ? name : "(unnamed)";
 }
 
+void Release(void* component)
+{
+    if (!component)
+        return;
+    auto* count = reinterpret_cast<volatile LONG*>(static_cast<char*>(component) + 8);
+    using Destroy = void (*)(void*);
+    if (InterlockedDecrement(count) == 0)
+        (*static_cast<Destroy**>(component))[4](component);
+}
+
 void CheckBindings(void* root, void* context)
 {
-    using FindName = void* (*)(void*, const char*);
     const char* rootType = TypeName(root);
     if (std::strcmp(rootType, "ls.UIWidget") != 0)
     {
@@ -80,7 +117,6 @@ void CheckBindings(void* root, void* context)
 
 void RunDetached(void* context)
 {
-    using Parse = void** (*)(void**, const char*);
     void* root = nullptr;
     At<Parse>(kParseXaml)(&root, kXaml);
     if (!root)
@@ -91,22 +127,108 @@ void RunDetached(void* context)
     CheckBindings(root, context);
     // ParseXaml gives us one ref, drop it.
     // Stock loader at 0x1420c2780 does the same thing.
-    auto* count = reinterpret_cast<volatile LONG*>(static_cast<char*>(root) + 8);
-    if (InterlockedDecrement(count) == 0)
-    {
-        using Destroy = void (*)(void*);
-        (*static_cast<Destroy**>(root))[4](root);
-    }
+    Release(root);
     log("noesisprobe: released detached root");
 }
 
 void OnSetDataContext(void* element, void* context)
 {
-    auto caller = reinterpret_cast<uintptr_t>(_ReturnAddress());
     setOriginal(element, context);
-    (void)caller;
     if (context && armed.exchange(false))
         RunDetached(context);
+}
+
+void* ChildAt(void* collection, int index)
+{
+    void* child = nullptr;
+    At<void** (*)(void*, void**, int)>(kCollectionGet)(
+        static_cast<uint8_t*>(collection) + 0x10, &child, index);
+    return child; // retained
+}
+
+int ChildCount(void* collection)
+{
+    return At<int (*)(void*)>(kCollectionCount)(static_cast<uint8_t*>(collection) + 0x10);
+}
+
+void* InventoryGrid(void* contentRoot)
+{
+    void* children = At<Getter>(kGetChildren)(contentRoot);
+    void* inventory = nullptr;
+    const int count = ChildCount(children);
+    for (int i = 0; i < count; ++i)
+    {
+        void* child = ChildAt(children, i);
+        if (std::strcmp(TypeName(child), "ls.UIWidget") == 0 &&
+            At<FindName>(kFindName)(child, "CharacterPanelContents"))
+        {
+            void* grid = At<FindName>(kFindName)(child, "InventoryColumn");
+            if (std::strcmp(TypeName(grid), "Grid") == 0 && !inventory)
+                inventory = grid;
+            else if (grid && inventory)
+            {
+                Release(child);
+                return nullptr;
+            }
+        }
+        Release(child);
+    }
+    return inventory; // CharacterPanel owns it
+}
+
+void ApplyVisibleRequest(void* grid, Request request)
+{
+    void* children = At<Getter>(kGetChildren)(grid);
+    const int count = ChildCount(children);
+    for (int i = 0; i < count; ++i)
+    {
+        void* child = ChildAt(children, i);
+        bool isProbe = std::strcmp(TypeName(child), "ls.UIWidget") == 0 &&
+                       At<FindName>(kFindName)(child, "SlotmogVisibleProbeMarker");
+        if (isProbe && request == Request::Hide)
+        {
+            At<void (*)(void*, void*)>(kCollectionRemove)(children, child);
+            log("noesisvisible: removed probe from InventoryColumn %p", grid);
+        }
+        Release(child);
+        if (isProbe)
+            return;
+    }
+    if (request == Request::Hide)
+        return;
+    void* root = nullptr;
+    At<Parse>(kParseXaml)(&root, kVisibleXaml);
+    if (std::strcmp(TypeName(root), "ls.UIWidget") == 0 &&
+        At<FindName>(kFindName)(root, "SlotmogVisibleProbeMarker"))
+    {
+        const int index = At<int (*)(void*, void*)>(kCollectionAdd)(children, root);
+        log("noesisvisible: inventory=%p root=%p childIndex=%d", grid, root, index);
+    }
+    else
+    {
+        log("noesisvisible: parse failed");
+    }
+    Release(root);
+}
+
+void OnUpdateWidgets(uint8_t* manager)
+{
+    updateOriginal(manager);
+    const auto request = visibleRequest.exchange(Request::None);
+    if (request == Request::None)
+        return;
+    auto layerOwner = *reinterpret_cast<uint8_t**>(manager + 0xe0);
+    auto windowManager = layerOwner ? *reinterpret_cast<uint8_t**>(layerOwner + 0x60) : nullptr;
+    auto contentRoot = windowManager ? *reinterpret_cast<void**>(windowManager + 0x2e8) : nullptr;
+    void* inventory = contentRoot ? InventoryGrid(contentRoot) : nullptr;
+    if (inventory)
+    {
+        ApplyVisibleRequest(inventory, request);
+    }
+    else
+    {
+        log("noesisvisible: not exactly one InventoryColumn");
+    }
 }
 }
 
@@ -118,6 +240,10 @@ void Install(uintptr_t imageBase, ui::LogFn logger)
                                 reinterpret_cast<void**>(&setOriginal));
     installed = status == MH_OK;
     log("noesisprobe: hook creation status %d", static_cast<int>(status));
+    status = MH_CreateHook(At<void*>(kUpdateWidgets), reinterpret_cast<void*>(&OnUpdateWidgets),
+                           reinterpret_cast<void**>(&updateOriginal));
+    visibleInstalled = status == MH_OK;
+    log("noesisvisible: hook creation status %d", static_cast<int>(status));
 }
 
 void Arm()
@@ -131,6 +257,17 @@ void Arm()
     {
         log("noesisprobe: no hook");
     }
+}
+
+void RequestVisible(bool show)
+{
+    if (!visibleInstalled)
+    {
+        log("noesisvisible: no hook");
+        return;
+    }
+    visibleRequest.store(show ? Request::Show : Request::Hide);
+    log("noesisvisible: %s requested", show ? "show" : "hide");
 }
 }
 #endif
