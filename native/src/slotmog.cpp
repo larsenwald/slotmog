@@ -584,6 +584,24 @@ void LoadLooks() {
     Log("loaded %zu saved looks, %zu hidden slots", g_slots.size(), g_hidden.size());
 }
 
+save_looks::Records CaptureLooks() {
+    std::lock_guard<std::recursive_mutex> lk(g_mx);
+    save_looks::Records records;
+    for (auto& [k, l] : g_slots) records.push_back({ { k.first.first, k.first.second }, k.second, false, l.guid, l.name });
+    for (auto& k : g_hidden) records.push_back({ { k.first.first, k.first.second }, k.second, true, {}, {} });
+    return records;
+}
+
+void RestoreLooks(save_looks::Records const& records) {
+    std::lock_guard<std::recursive_mutex> lk(g_mx);
+    g_slots.clear(); g_hidden.clear();
+    for (auto& r : records) {
+        const LookKey key{ { r.uuid[0], r.uuid[1] }, r.slot };
+        if (r.hidden) g_hidden.insert(key);
+        else g_slots[key] = Look{ r.templateId, r.name };
+    }
+}
+
 // do it now so everything rebuilt this frame matches
 void SyncSlotNowSEH(uint64_t chr, int slot) {
     __try {
@@ -1112,7 +1130,7 @@ DWORD WINAPI Init(LPVOID) {
         MH_RemoveHook(MH_ALL_HOOKS);
         return 0;
     }
-    if (!save_looks::Install(g_base, &Log)) Log("save hooks failed");
+    if (!save_looks::Install(g_base, &CaptureLooks, &RestoreLooks, &Log)) Log("per-save: hook setup failed");
     ui::Install(&Log, g_dir);
 #if defined(SLOTMOG_NOESIS_PROBE) && !defined(SLOTMOG_RELEASE)
     noesis_probe::Install(g_base, &Log);
