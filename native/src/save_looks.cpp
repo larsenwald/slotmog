@@ -1,11 +1,14 @@
 // looks per save. every <name>.lsv gets a <name>.lsv.slotmog next to it
 #include <windows.h>
 #include <intrin.h>
+#include <cctype>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <mutex>
+#include <sstream>
 #include "MinHook.h"
 #include "save_looks.h"
 extern "C" {
@@ -51,23 +54,71 @@ std::mutex g_loadMx;
 Records g_loaded;          // the host prepares the load before the client unloads, so keep them until it's running
 bool g_loading = false;
 
-// "<uuid> <slot> <hidden> <guid> <name>" per line
+// size, write time and header. an old .slotmog from before the save was overwritten shouldn't match
+std::string Stamp(fs::path const& lsv) {
+    HANDLE f = CreateFileW(lsv.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return {};
+    BY_HANDLE_FILE_INFORMATION fi{}; unsigned char hdr[40]; DWORD got = 0;
+    bool ok = GetFileInformationByHandle(f, &fi) && ReadFile(f, hdr, sizeof hdr, &got, nullptr) && got == sizeof hdr;
+    CloseHandle(f);
+    if (!ok || memcmp(hdr, "LSPK", 4)) return {};
+    char s[160];
+    int n = snprintf(s, sizeof s, "%lx:%lx:%lx:%lx:", fi.nFileSizeHigh, fi.nFileSizeLow, fi.ftLastWriteTime.dwHighDateTime, fi.ftLastWriteTime.dwLowDateTime);
+    for (auto b : hdr) n += snprintf(s + n, sizeof s - n, "%02x", b);
+    return s;
+}
+
+// "Slotmog 1 <stamp>", then "<uuid> <slot> <hidden> <guid> <name>" per line
 void WriteLooks(fs::path const& lsv, Records const& looks) {
-    fs::path path = lsv;
+    std::string stamp = Stamp(lsv);
+    if (stamp.empty()) { g_log("per-save: can't read %ls", lsv.filename().c_str()); return; }
+    fs::path path = lsv, tmp;
     path += L".slotmog";
-    std::ofstream f(path, std::ios::binary);
-    for (auto& r : looks)
-        f << std::hex << r.uuid[0] << ' ' << r.uuid[1] << std::dec << ' ' << r.slot << ' ' << r.hidden << ' ' << std::quoted(r.templateId) << ' ' << std::quoted(r.name) << '\n';
+    tmp = path; tmp += L".tmp";
+    {
+        std::ofstream f(tmp, std::ios::binary);
+        f << "Slotmog 1 " << stamp << '\n';
+        for (auto& r : looks) {
+            std::string name = r.name;
+            for (auto& c : name) if (c == '\r' || c == '\n') c = ' ';
+            f << std::hex << r.uuid[0] << ' ' << r.uuid[1] << std::dec << ' ' << r.slot << ' ' << r.hidden << ' ' << std::quoted(r.templateId) << ' ' << std::quoted(name) << '\n';
+        }
+        f.close();
+        if (!f) { DeleteFileW(tmp.c_str()); g_log("per-save: could not write %ls", tmp.filename().c_str()); return; }
+    }
+    if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) { DeleteFileW(tmp.c_str()); g_log("per-save: could not replace %ls", path.filename().c_str()); return; }
     g_log("per-save: wrote %zu records for %ls", looks.size(), lsv.filename().c_str());
 }
 
+bool IsGuid(std::string const& s) {
+    if (s.size() != 36) return false;
+    for (size_t i = 0; i < s.size(); i++) {
+        if (i == 8 || i == 13 || i == 18 || i == 23) { if (s[i] != '-') return false; }
+        else if (!isxdigit((unsigned char)s[i])) return false;
+    }
+    return true;
+}
+
+// all or nothing, half an outfit is worse than none
 Records ReadLooks(fs::path const& lsv) {
     if (lsv.empty()) return {};
     fs::path path = lsv;
     path += L".slotmog";
+    std::error_code ec;
+    if (fs::file_size(path, ec) > 1024 * 1024 || ec) return {};
     std::ifstream f(path, std::ios::binary);
-    Records looks; Record r{};
-    while (f >> std::hex >> r.uuid[0] >> r.uuid[1] >> std::dec >> r.slot >> r.hidden >> std::quoted(r.templateId) >> std::quoted(r.name)) looks.push_back(r);
+    std::string line, stamp = Stamp(lsv);
+    std::getline(f, line);
+    if (stamp.empty() || line != "Slotmog 1 " + stamp) { g_log("per-save: %ls belongs to an older save, ignored", path.filename().c_str()); return {}; }
+    Records looks;
+    while (std::getline(f, line)) {
+        if (f.eof()) return {};   // no newline = cut off
+        Record r{};
+        std::istringstream row(line);
+        row >> std::hex >> r.uuid[0] >> r.uuid[1] >> std::dec >> r.slot >> r.hidden >> std::quoted(r.templateId) >> std::quoted(r.name);
+        if (!row || !(row >> std::ws).eof() || r.slot < 0 || r.slot >= 19 || (r.hidden ? !r.templateId.empty() : !IsGuid(r.templateId))) return {};
+        looks.push_back(std::move(r));
+    }
     return looks;
 }
 
