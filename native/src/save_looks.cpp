@@ -1,12 +1,16 @@
 // looks per save. every <name>.lsv gets a <name>.lsv.slotmog next to it
 #include <windows.h>
 #include <intrin.h>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
-#include <string>
+#include <mutex>
 #include "MinHook.h"
 #include "save_looks.h"
+extern "C" {
+#include "../third_party/minhook/src/buffer.h"
+}
 
 namespace save_looks {
 namespace {
@@ -17,6 +21,8 @@ constexpr uintptr_t RVA_MoveFile = 0x416ae10;       // bool(from, to, flags). th
 constexpr uintptr_t RVA_MoveReturn = 0x2a3ceca;     // the one move that puts it in the save folder
 constexpr uintptr_t RVA_PrepareLoad = 0x2a397a0;    // (manager, error, name)
 constexpr uintptr_t RVA_LoadReturn = 0x2f9de72;
+constexpr uintptr_t RVA_NotifyState = 0x188432c;    // void(listener, u32 states[2]), every state change goes through it
+constexpr uintptr_t RVA_NotifyCall = 0x17ef173;     // the client's call to it
 
 uintptr_t g_base = 0;
 Snapshot g_snapshot = nullptr;
@@ -33,10 +39,17 @@ fs::path Utf8(std::string const& s) { return fs::path(std::u8string(s.begin(), s
 using WritePackage_t = void(__fastcall*)(void* job);
 using MoveFile_t = bool(__fastcall*)(GameStr const* from, GameStr const* to, bool flags);
 using PrepareLoad_t = void*(__fastcall*)(uint8_t* manager, uint8_t* error, GameStr const* name);
+using NotifyState_t = void(__fastcall*)(void* listener, uint32_t const* states);
 WritePackage_t o_WritePackage = nullptr;
 MoveFile_t o_MoveFile = nullptr;
 PrepareLoad_t o_PrepareLoad = nullptr;
+NotifyState_t o_NotifyState = nullptr;
+
 thread_local fs::path* t_written = nullptr;   // set while saving, gets the path of the .lsv
+
+std::mutex g_loadMx;
+Records g_loaded;          // the host prepares the load before the client unloads, so keep them until it's running
+bool g_loading = false;
 
 // "<uuid> <slot> <hidden> <guid> <name>" per line
 void WriteLooks(fs::path const& lsv, Records const& looks) {
@@ -49,6 +62,7 @@ void WriteLooks(fs::path const& lsv, Records const& looks) {
 }
 
 Records ReadLooks(fs::path const& lsv) {
+    if (lsv.empty()) return {};
     fs::path path = lsv;
     path += L".slotmog";
     std::ifstream f(path, std::ios::binary);
@@ -57,31 +71,97 @@ Records ReadLooks(fs::path const& lsv) {
     return looks;
 }
 
+// only ...\Savegames\Story\<name>\<name>.lsv
+fs::path StorySave(GameStr const* s) {
+    fs::path p = Utf8(Str(s)).lexically_normal();
+    if (!p.is_absolute() || _wcsicmp(p.extension().c_str(), L".lsv")) return {};
+    fs::path story = p.parent_path().parent_path();
+    if (_wcsicmp(story.filename().c_str(), L"Story") || _wcsicmp(story.parent_path().filename().c_str(), L"Savegames")) return {};
+    return p;
+}
+
 void __fastcall hk_WritePackage(void* job) {   // not the game thread
-    Records looks = g_snapshot();
+    Records looks; bool have = false;
+    try { looks = g_snapshot(); have = true; } catch (...) {}
     fs::path lsv;
     t_written = &lsv;
     o_WritePackage(job);
     t_written = nullptr;
     auto out = *reinterpret_cast<uint8_t**>(static_cast<uint8_t*>(job) + 0x10);
-    if (out && out[0x120] && !lsv.empty()) WriteLooks(lsv, looks);   // 0x120 = it worked
+    if (!have || !out || !out[0x120]) return;   // 0x120 = it worked
+    try {
+        if (lsv.empty()) g_log("per-save: that wasn't a story save");
+        else WriteLooks(lsv, looks);
+    } catch (...) { g_log("per-save: writing the looks failed"); }
 }
 
 bool __fastcall hk_MoveFile(GameStr const* from, GameStr const* to, bool flags) {
     bool r = o_MoveFile(from, to, flags);
-    if (r && t_written && reinterpret_cast<uintptr_t>(_ReturnAddress()) == g_base + RVA_MoveReturn) *t_written = Utf8(Str(to));
+    if (r && t_written && reinterpret_cast<uintptr_t>(_ReturnAddress()) == g_base + RVA_MoveReturn) try { *t_written = StorySave(to); } catch (...) {}
     return r;
 }
 
 void* __fastcall hk_PrepareLoad(uint8_t* manager, uint8_t* error, GameStr const* name) {
     void* r = o_PrepareLoad(manager, error, name);
     if (reinterpret_cast<uintptr_t>(_ReturnAddress()) != g_base + RVA_LoadReturn || error[4]) return r;
-    if (auto desc = *reinterpret_cast<uint8_t**>(manager + 0x108)) {
-        Records looks = ReadLooks(Utf8(Str(reinterpret_cast<GameStr*>(desc + 0x88))));
-        g_log("per-save: %zu records from the save", looks.size());
-        if (!looks.empty()) g_restore(looks);
-    }
+    Records looks;
+    try {
+        if (auto desc = *reinterpret_cast<uint8_t**>(manager + 0x108)) {
+            fs::path lsv = StorySave(reinterpret_cast<GameStr*>(desc + 0x88));
+            looks = ReadLooks(lsv);
+        }
+    } catch (...) { looks.clear(); g_log("per-save: reading the looks failed"); }
+    try {
+        std::lock_guard<std::mutex> lk(g_loadMx);
+        g_loaded = std::move(looks); g_loading = true;
+        g_restore(g_loaded, false);
+        g_log("per-save: %zu records from the save", g_loaded.size());
+    } catch (...) { g_log("per-save: could not restore the looks"); }
     return r;
+}
+
+void __fastcall hk_NotifyState(void* listener, uint32_t const* states) {
+    const uint32_t to = states[1];   // 7 = menu, 15 = unload, 18 = running
+    if (to == 7 || to == 15 || to == 18) {
+        try {
+            std::lock_guard<std::mutex> lk(g_loadMx);
+            if (to == 7) g_loading = false;
+            if (to != 18) g_restore(g_loading ? g_loaded : Records{}, true);
+            else { g_loading = false; g_loaded.clear(); }
+        } catch (...) { g_log("per-save: could not reset the looks"); }
+    }
+    o_NotifyState(listener, states);
+}
+
+// NotifyState is two instructions, too short for minhook. other listeners use it too, so only change the one call
+// that's for the client state. the offset in that call is 4 byte aligned, so it can be swapped while the game runs
+LONG g_callOriginal = 0, g_callOurs = 0;
+bool g_callPatched = false;
+
+bool SwapCall(LONG from, LONG to) {
+    auto call = reinterpret_cast<uint8_t*>(g_base + RVA_NotifyCall);
+    DWORD old;
+    if (*call != 0xe8 || !VirtualProtect(call + 1, 4, PAGE_EXECUTE_READWRITE, &old)) return false;
+    LONG was = InterlockedCompareExchange(reinterpret_cast<volatile LONG*>(call + 1), to, from);
+    VirtualProtect(call + 1, 4, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), call, 5);
+    return was == from;
+}
+
+bool PatchNotifyCall() {
+    auto call = reinterpret_cast<uint8_t*>(g_base + RVA_NotifyCall);
+    auto jmp = static_cast<uint8_t*>(AllocateBuffer(call));   // minhook's allocator, has to be within 2 GB
+    if (!jmp) return false;
+    void* target = (void*)&hk_NotifyState;
+    memcpy(jmp, "\xff\x25\0\0\0\0", 6);   // jmp [rip+0]
+    memcpy(jmp + 6, &target, 8);
+    FlushInstructionCache(GetCurrentProcess(), jmp, 14);
+    o_NotifyState = reinterpret_cast<NotifyState_t>(g_base + RVA_NotifyState);
+    g_callOriginal = (LONG)(reinterpret_cast<uint8_t*>(o_NotifyState) - (call + 5));
+    g_callOurs = (LONG)(jmp - (call + 5));
+    g_callPatched = SwapCall(g_callOriginal, g_callOurs);
+    if (!g_callPatched) FreeBuffer(jmp);
+    return g_callPatched;
 }
 
 }
@@ -90,7 +170,14 @@ bool Install(uintptr_t base, Snapshot snapshot, Restore restore, Log log) {
     g_base = base; g_snapshot = snapshot; g_restore = restore; g_log = log;
     return MH_CreateHook((void*)(base + RVA_WritePackage), (void*)&hk_WritePackage, (void**)&o_WritePackage) == MH_OK &&
            MH_CreateHook((void*)(base + RVA_MoveFile), (void*)&hk_MoveFile, (void**)&o_MoveFile) == MH_OK &&
-           MH_CreateHook((void*)(base + RVA_PrepareLoad), (void*)&hk_PrepareLoad, (void**)&o_PrepareLoad) == MH_OK;
+           MH_CreateHook((void*)(base + RVA_PrepareLoad), (void*)&hk_PrepareLoad, (void**)&o_PrepareLoad) == MH_OK &&
+           PatchNotifyCall();
+}
+
+bool DisableSessionHook() {
+    if (g_callPatched && !SwapCall(g_callOurs, g_callOriginal)) return false;
+    g_callPatched = false;
+    return true;
 }
 
 }

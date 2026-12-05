@@ -592,9 +592,10 @@ save_looks::Records CaptureLooks() {
     return records;
 }
 
-void RestoreLooks(save_looks::Records const& records) {
+void RestoreLooks(save_looks::Records const& records, bool unloading) {
     std::lock_guard<std::recursive_mutex> lk(g_mx);
     g_slots.clear(); g_hidden.clear();
+    if (unloading) g_applied.clear();
     for (auto& r : records) {
         const LookKey key{ { r.uuid[0], r.uuid[1] }, r.slot };
         if (r.hidden) g_hidden.insert(key);
@@ -1135,7 +1136,7 @@ DWORD WINAPI Init(LPVOID) {
 #if defined(SLOTMOG_NOESIS_PROBE) && !defined(SLOTMOG_RELEASE)
     noesis_probe::Install(g_base, &Log);
 #endif
-    if (MH_EnableHook(MH_ALL_HOOKS) != MH_OK) { Log("enable hooks failed"); return 0; }
+    if (MH_EnableHook(MH_ALL_HOOKS) != MH_OK) { save_looks::DisableSessionHook(); Log("enable hooks failed"); return 0; }
     Log("hooks enabled");
     { std::lock_guard<std::recursive_mutex> lk(g_mx); LoadLooks(); }
 #ifndef SLOTMOG_RELEASE
@@ -1149,6 +1150,7 @@ DWORD WINAPI Init(LPVOID) {
 #ifndef SLOTMOG_RELEASE
 // for unloading it while the game runs
 extern "C" __declspec(dllexport) DWORD WINAPI SlotmogShutdown(LPVOID) {
+    if (!save_looks::DisableSessionHook()) { Log("per-save: session hook is stuck"); return 0; }
     g_quit = true;
     if (g_cmdThread) { WaitForSingleObject(g_cmdThread, 2000); CloseHandle(g_cmdThread); g_cmdThread = nullptr; }
     MH_DisableHook(MH_ALL_HOOKS);
