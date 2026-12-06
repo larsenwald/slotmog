@@ -973,10 +973,19 @@ void BuildModel(uint64_t chr, ui::Model& m) {   // needs g_mx
     }
 }
 
+// character creation etc uses a dummy, no uuid and no bags. ignore those
+bool IsRealCharacterSEH(uint64_t chr) {
+    __try {
+        if (!GetComponentRaw(g_world, chr, TID_Uuid, 0x10)) return false;
+        auto owner = reinterpret_cast<uint8_t*>(GetComponentRaw(g_world, chr, TID_InventoryOwner, 0x18));
+        return owner && *reinterpret_cast<uint32_t*>(owner + 0xc) > 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
 bool PanelOpenFor(uint64_t& chr) {
     void* pd; uint64_t ent;
     { std::lock_guard<std::recursive_mutex> lk(g_mx); pd = g_pd; ent = g_pdEntity; chr = g_pdOwner; }
-    return pd && PaperdollAliveSEH(pd, ent, g_world);
+    return pd && PaperdollAliveSEH(pd, ent, g_world) && IsRealCharacterSEH(chr);
 }
 
 void UpdatePanel() {
