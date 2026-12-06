@@ -20,8 +20,6 @@ namespace {
 namespace fs = std::filesystem;
 
 constexpr uintptr_t RVA_WritePackage = 0x2a3d1c0;   // void(job*), on a worker thread
-constexpr uintptr_t RVA_MoveFile = 0x416ae10;       // bool(from, to, flags). the .lsv is written somewhere else and then moved
-constexpr uintptr_t RVA_MoveReturn = 0x2a3ceca;     // the one move that puts it in the save folder
 constexpr uintptr_t RVA_PrepareLoad = 0x2a397a0;    // (manager, error, name)
 constexpr uintptr_t RVA_LoadReturn = 0x2f9de72;
 constexpr uintptr_t RVA_NotifyState = 0x188432c;    // void(listener, u32 states[2]), every state change goes through it
@@ -40,21 +38,17 @@ std::string Str(GameStr const* s) {
 fs::path Utf8(std::string const& s) { return fs::path(std::u8string(s.begin(), s.end())); }
 
 using WritePackage_t = void(__fastcall*)(void* job);
-using MoveFile_t = bool(__fastcall*)(GameStr const* from, GameStr const* to, bool flags);
 using PrepareLoad_t = void*(__fastcall*)(uint8_t* manager, uint8_t* error, GameStr const* name);
 using NotifyState_t = void(__fastcall*)(void* listener, uint32_t const* states);
 WritePackage_t o_WritePackage = nullptr;
-MoveFile_t o_MoveFile = nullptr;
 PrepareLoad_t o_PrepareLoad = nullptr;
 NotifyState_t o_NotifyState = nullptr;
-
-thread_local fs::path* t_written = nullptr;   // set while saving, gets the path of the .lsv
 
 std::mutex g_loadMx;
 Records g_loaded;          // the host prepares the load before the client unloads, so keep them until it's running
 bool g_loading = false;
 
-// size, write time and header. an old .slotmog from before the save was overwritten shouldn't match
+// size + header. an old .slotmog from before the save was overwritten shouldn't match
 std::string Stamp(fs::path const& lsv) {
     HANDLE f = CreateFileW(lsv.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
     if (f == INVALID_HANDLE_VALUE) return {};
@@ -63,7 +57,7 @@ std::string Stamp(fs::path const& lsv) {
     CloseHandle(f);
     if (!ok || memcmp(hdr, "LSPK", 4)) return {};
     char s[160];
-    int n = snprintf(s, sizeof s, "%lx:%lx:%lx:%lx:", fi.nFileSizeHigh, fi.nFileSizeLow, fi.ftLastWriteTime.dwHighDateTime, fi.ftLastWriteTime.dwLowDateTime);
+    int n = snprintf(s, sizeof s, "%lx:%lx:", fi.nFileSizeHigh, fi.nFileSizeLow);   // NOT the write time, the game changes it afterwards
     for (auto b : hdr) n += snprintf(s + n, sizeof s - n, "%02x", b);
     return s;
 }
@@ -131,25 +125,29 @@ fs::path StorySave(GameStr const* s) {
     return p;
 }
 
+// we only get the name when it saves, so look through the profiles for it
+fs::path FindSave(std::string const& name) {
+    if (name.empty() || name.size() > 260 || name.find_first_of("\\/:") != std::string::npos || name.find("..") != std::string::npos) return {};
+    wchar_t local[MAX_PATH];
+    if (!GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH)) return {};
+    std::error_code ec, ec2;
+    for (auto& profile : fs::directory_iterator(fs::path(local) / L"Larian Studios\\Baldur's Gate 3\\PlayerProfiles", ec))
+        for (auto& f : fs::directory_iterator(profile.path() / L"Savegames\\Story" / Utf8(name), ec2))
+            if (!_wcsicmp(f.path().extension().c_str(), L".lsv")) return f.path();
+    return {};
+}
+
 void __fastcall hk_WritePackage(void* job) {   // not the game thread
     Records looks; bool have = false;
     try { looks = g_snapshot(); have = true; } catch (...) {}
-    fs::path lsv;
-    t_written = &lsv;
     o_WritePackage(job);
-    t_written = nullptr;
     auto out = *reinterpret_cast<uint8_t**>(static_cast<uint8_t*>(job) + 0x10);
     if (!have || !out || !out[0x120]) return;   // 0x120 = it worked
     try {
-        if (lsv.empty()) g_log("per-save: that wasn't a story save");
+        fs::path lsv = FindSave(Str(reinterpret_cast<GameStr*>(out)));
+        if (lsv.empty()) g_log("per-save: can't find the save it just wrote");
         else WriteLooks(lsv, looks);
     } catch (...) { g_log("per-save: writing the looks failed"); }
-}
-
-bool __fastcall hk_MoveFile(GameStr const* from, GameStr const* to, bool flags) {
-    bool r = o_MoveFile(from, to, flags);
-    if (r && t_written && reinterpret_cast<uintptr_t>(_ReturnAddress()) == g_base + RVA_MoveReturn) try { *t_written = StorySave(to); } catch (...) {}
-    return r;
 }
 
 void* __fastcall hk_PrepareLoad(uint8_t* manager, uint8_t* error, GameStr const* name) {
@@ -159,6 +157,7 @@ void* __fastcall hk_PrepareLoad(uint8_t* manager, uint8_t* error, GameStr const*
     try {
         if (auto desc = *reinterpret_cast<uint8_t**>(manager + 0x108)) {
             fs::path lsv = StorySave(reinterpret_cast<GameStr*>(desc + 0x88));
+            g_log("per-save: loading %ls", lsv.empty() ? L"(not a story save)" : lsv.filename().c_str());
             looks = ReadLooks(lsv);
         }
     } catch (...) { looks.clear(); g_log("per-save: reading the looks failed"); }
@@ -220,7 +219,6 @@ bool PatchNotifyCall() {
 bool Install(uintptr_t base, Snapshot snapshot, Restore restore, Log log) {
     g_base = base; g_snapshot = snapshot; g_restore = restore; g_log = log;
     return MH_CreateHook((void*)(base + RVA_WritePackage), (void*)&hk_WritePackage, (void**)&o_WritePackage) == MH_OK &&
-           MH_CreateHook((void*)(base + RVA_MoveFile), (void*)&hk_MoveFile, (void**)&o_MoveFile) == MH_OK &&
            MH_CreateHook((void*)(base + RVA_PrepareLoad), (void*)&hk_PrepareLoad, (void**)&o_PrepareLoad) == MH_OK &&
            PatchNotifyCall();
 }
