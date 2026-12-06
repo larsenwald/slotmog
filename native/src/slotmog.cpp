@@ -20,6 +20,7 @@
 #include <intrin.h>
 #include "MinHook.h"
 #include "empty_slots.h"
+#include "save_looks.h"
 #include "ui.h"
 #if defined(SLOTMOG_NOESIS_PROBE) && !defined(SLOTMOG_RELEASE)
 #include "noesis_probe.h"
@@ -39,7 +40,6 @@ constexpr DWORD kGameImageSize = 0x65b6000;
 constexpr uintptr_t RVA_SlotMaskCallback = 0x1fb0cf0;  // void(ctx*, uint8 slot, uint64* itemHandle)
 constexpr uintptr_t RVA_GetItemComponent = 0x0793890;  // ecl::Item*(world, handle)
 constexpr uintptr_t RVA_FS_Create        = 0x4195070;  // MainTable::CreateFromString(main, uint32* out, LSStringView*)
-constexpr uintptr_t RVA_FS_IncRef        = 0x4170d20;  // void(uint32 index)
 constexpr uintptr_t RVA_gGlobalStringTable = 0x604c320; // GlobalStringTable*
 constexpr uintptr_t RVA_gGlobalTemplateManager = 0x6048940; // GlobalTemplateManager*
 constexpr uintptr_t RVA_EquipVisualBuild = 0x1fa9490;  // EquipmentVisualRequest*(out, uint8 slot, {handle, world}*, params*, char)  (paperdoll)
@@ -91,8 +91,11 @@ struct Look { std::string guid; std::string name; uint32_t id = 0xFFFFFFFF; void
 using Guid = std::pair<uint64_t, uint64_t>;             // raw
 using SlotKey = std::pair<uint64_t, int>;               // character handle, slot
 using LookKey = std::pair<Guid, int>;                   // character uuid, slot
-std::map<LookKey, Look> g_slots;                        // assigned looks (persisted to looks.txt)
-std::set<LookKey> g_hidden;                             // hidden slots, saved too
+std::map<LookKey, Look> g_slots;
+std::set<LookKey> g_hidden;
+std::unordered_map<std::string, uint32_t> g_templateIds; // one FixedString per guid, kept
+struct MenuTarget { uint64_t chr = 0; int slot = -1; };
+MenuTarget g_menuTarget, g_emptyMenuTarget;
 struct Applied { SlotKey key; uint32_t origId; uint32_t lookId; };
 std::unordered_map<uint64_t, Applied> g_applied;        // items we touched
 std::map<SlotKey, uint64_t> g_seen;                     // last item per (character, slot)
@@ -116,7 +119,6 @@ struct LSStringView { const char* data; uint32_t size; };
 using SlotMaskCallback_t = void(__fastcall*)(void* ctx, uint8_t slot, uint64_t* item);
 using GetComponent_t = void*(__fastcall*)(void* world, uint64_t handle);
 using FSCreate_t = uint32_t*(__fastcall*)(void* main, uint32_t* out, LSStringView* sv);
-using FSIncRef_t = void(__fastcall*)(uint32_t);
 using ReloadProc_t = void(__fastcall*)(uint8_t* system, void** worldRef);
 using CharReloadA_t = void(__fastcall*)(void* chr, bool);
 using CharReloadB_t = void(__fastcall*)(void* chr);
@@ -451,8 +453,11 @@ bool SyncLockedSEH(void* slotMap) {
     } __except (EXCEPTION_EXECUTE_HANDLER) { Log("sync slots: crashed"); return false; }
 }
 
-void SyncSlots(void* slotMap) {
+void SyncSlots(void* world, void* slotMap) {
     std::lock_guard<std::recursive_mutex> lk(g_mx);
+    if (!world) return;
+    if (!g_world) g_world = world;
+    if (g_world != world) return;
     if (g_slots.empty() && g_applied.empty()) return;
     SyncLockedSEH(slotMap);
 }
@@ -460,7 +465,7 @@ void SyncSlots(void* slotMap) {
 // fix up GameObjectVisual before the builder reads it
 thread_local bool t_inCharBuild = false;
 void* __fastcall hk_CharVisualBuild(void* a, void* b, void* c, void* d, void* e, void* f) {
-    if (g_world) SyncSlots(c);
+    SyncSlots(*static_cast<void**>(b), c);
     const bool wasBuilding = t_inCharBuild;
     t_inCharBuild = true;
     void* r = empty_slots::BuildWorld(a, static_cast<void**>(b), c, d, e, f, o_CharVisualBuild);
@@ -548,39 +553,52 @@ void* __fastcall hk_EquipVisualBuild(void* out, uint8_t slot, uint64_t* ref, voi
 
 bool ResolveLookSEH(Look& l) {
     __try {
-        l.id = MakeFixedString(l.guid.c_str());
+        auto found = g_templateIds.find(l.guid);
+        l.id = found == g_templateIds.end() ? MakeFixedString(l.guid.c_str()) : found->second;
         if (l.id == 0xFFFFFFFF) return false;
+        if (found == g_templateIds.end()) g_templateIds.emplace(l.guid, l.id);
         l.tmpl = FindTemplate(l.id);
         if (!l.tmpl) return false;
-        At<FSIncRef_t>(RVA_FS_IncRef)(l.id);  // keep the string alive while assigned
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
-// %LOCALAPPDATA%\Slotmog\looks.txt, "<uuid hex32> <slot> <template guid>" per line
-void SaveLooks() {
-    std::wstring tmp = g_dir + L"\\looks.tmp", path = g_dir + L"\\looks.txt";
-    FILE* f = _wfopen(tmp.c_str(), L"w");
-    if (!f) { Log("could not write looks"); return; }
-    for (auto& [k, l] : g_slots) fprintf(f, "%016llx%016llx %d %s %s\n", k.first.first, k.first.second, k.second, l.guid.c_str(), l.name.c_str());
-    for (auto& k : g_hidden) fprintf(f, "hide %016llx%016llx %d\n", k.first.first, k.first.second, k.second);
-    fclose(f);
-    MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
+save_looks::Records CaptureLooks() {
+    std::lock_guard<std::recursive_mutex> lk(g_mx);
+    save_looks::Records records;
+    records.reserve(g_slots.size() + g_hidden.size());
+    for (auto const& [k, l] : g_slots)
+        records.push_back({ {k.first.first, k.first.second}, k.second, false, l.guid, l.name });
+    for (auto const& k : g_hidden)
+        records.push_back({ {k.first.first, k.first.second}, k.second, true, {}, {} });
+    return records;
 }
 
-void LoadLooks() {
-    FILE* f = _wfopen((g_dir + L"\\looks.txt").c_str(), L"r");
-    if (!f) return;
-    char line[256];
-    while (fgets(line, sizeof line, f)) {
-        unsigned long long a, b; int slot; char guid[128] = {}, name[160] = {};
-        if (sscanf(line, "hide %16llx%16llx %d", &a, &b, &slot) == 3) { g_hidden.insert({ { a, b }, slot }); continue; }
-        if (sscanf(line, "%16llx%16llx %d %127s %159[^\r\n]", &a, &b, &slot, guid, name) < 4) continue;
-        Look l; l.guid = guid; l.name = name;
-        g_slots[{ { a, b }, slot }] = l;
+void RestoreLooks(save_looks::Records const& records, bool unloading) {
+    std::map<LookKey, Look> slots;
+    std::set<LookKey> hidden;
+    for (auto const& record : records) {
+        const LookKey key{ {record.uuid[0], record.uuid[1]}, record.slot };
+        if (record.hidden) hidden.insert(key);
+        else slots.insert_or_assign(key, Look{record.templateId, record.name});
     }
-    fclose(f);
-    Log("loaded %zu saved looks, %zu hidden slots", g_slots.size(), g_hidden.size());
+    std::lock_guard<std::recursive_mutex> lk(g_mx);
+    g_slots.swap(slots);
+    g_hidden.swap(hidden);
+    if (unloading) {
+        g_world = nullptr;
+        g_applied.clear();
+    }
+    g_seen.clear();
+    g_names.clear();
+    g_reload.clear();
+    g_pdSlots.clear();
+    g_pd = nullptr;
+    g_queue.clear();
+    g_menuTarget = {}; g_emptyMenuTarget = {};
+    std::lock_guard<std::mutex> uiLock(ui::mx);
+    ui::pickRequest = {};
+    ui::actions.clear();
 }
 
 // do it now so everything rebuilt this frame matches
@@ -599,7 +617,6 @@ void SetSlotLook(uint64_t chr, int slot, std::string const& guid, std::string co
     if (!UuidOf(chr, g)) { Log("slot %d of %016llx: not a character with a uuid", slot, chr); return; }
     if (!ResolveLookSEH(l)) { Log("slot %d of %016llx: template %s not found", slot, chr, guid.c_str()); return; }
     g_slots[{ g, slot }] = l;
-    SaveLooks();
     Log("slot %d of %016llx: look %s", slot, chr, guid.c_str());
     SyncSlotNowSEH(chr, slot);
     g_reload.insert(chr);
@@ -608,7 +625,7 @@ void SetSlotLook(uint64_t chr, int slot, std::string const& guid, std::string co
 
 void ClearSlotLook(uint64_t chr, int slot) {
     Guid g;
-    if (UuidOf(chr, g) && g_slots.erase({ g, slot })) { Log("slot %d of %016llx: look removed", slot, chr); SaveLooks(); }
+    if (UuidOf(chr, g) && g_slots.erase({ g, slot })) Log("slot %d of %016llx: look removed", slot, chr);
     SyncSlotNowSEH(chr, slot);
     g_reload.insert(chr);
     g_pdSlots[chr].push_back((uint8_t)slot);
@@ -619,35 +636,9 @@ void SetSlotHidden(uint64_t chr, int slot, bool hide) {
     if (!UuidOf(chr, g)) return;
     bool changed = hide ? g_hidden.insert({ g, slot }).second : g_hidden.erase({ g, slot }) > 0;
     if (!changed) return;
-    SaveLooks();
     Log("slot %d of %016llx: %s", slot, chr, hide ? "hidden" : "shown");
     g_reload.insert(chr);
     g_pdSlots[chr].push_back((uint8_t)slot);
-}
-
-// presets\<name>.txt, "<slot> <template guid>" per line
-std::wstring PresetPath(const char* name) {
-    std::wstring dir = g_dir + L"\\presets";
-    CreateDirectoryW(dir.c_str(), nullptr);
-    return dir + L"\\" + std::wstring(name, name + strlen(name)) + L".txt";
-}
-
-void SavePreset(uint64_t chr, const char* name) {
-    std::lock_guard<std::recursive_mutex> lk(g_mx);
-    Guid g;
-    if (!UuidOf(chr, g)) return;
-    FILE* f = _wfopen(PresetPath(name).c_str(), L"w");
-    if (!f) { Log("preset %s: can't write", name); return; }
-    for (auto& [k, l] : g_slots) if (k.first == g) fprintf(f, "%d %s\n", k.second, l.guid.c_str());
-    fclose(f);
-}
-
-void LoadPreset(uint64_t chr, const char* name) {
-    FILE* f = _wfopen(PresetPath(name).c_str(), L"r");
-    if (!f) { Log("no preset %s", name); return; }
-    int slot; char guid[128];
-    while (fscanf(f, "%d %127s", &slot, guid) == 2) SetSlotLook(chr, slot, guid);
-    fclose(f);
 }
 
 bool RestoreAllLockedSEH() {
@@ -765,9 +756,6 @@ constexpr int kMenuBase = 1000;
 enum MenuAction { MA_Change = kMenuBase, MA_Remove, MA_Hide, MA_Show, MA_EmptyChange, MA_EmptyRemove };
 struct MenuBuild { void* coll = nullptr; uint64_t item = NullHandle; uint8_t src[0x80]; bool haveSrc = false; };
 thread_local MenuBuild t_menu;
-struct MenuTarget { uint64_t chr = 0; int slot = -1; };
-MenuTarget g_menuTarget;   // g_mx
-MenuTarget g_emptyMenuTarget;
 
 void** __fastcall hk_RowCreate(void** out, int actionId, uint8_t* src, char enabled) {
     if (src) { t_menu.item = *reinterpret_cast<uint64_t*>(src + 0x18); memcpy(t_menu.src, src, 0x80); t_menu.haveSrc = true; }
@@ -1018,10 +1006,6 @@ void UpdatePanel() {
 }
 
 void __fastcall hk_ReloadProc(uint8_t* system, void** worldRef) {
-    o_ReloadProc(system, worldRef);
-    if (g_world == *worldRef) UpdatePanel();
-    std::vector<uint64_t> rl;
-    std::map<uint64_t, std::vector<uint8_t>> pds;
     {
         std::lock_guard<std::recursive_mutex> lk(g_mx);
         if (g_world != *worldRef) {   // new world, all handles are dead
@@ -1033,6 +1017,13 @@ void __fastcall hk_ReloadProc(uint8_t* system, void** worldRef) {
             std::lock_guard<std::mutex> uiLock(ui::mx);
             ui::pickRequest = {}; ui::actions.clear();
         }
+    }
+    o_ReloadProc(system, worldRef);
+    if (*worldRef && g_world == *worldRef) UpdatePanel();
+    std::vector<uint64_t> rl;
+    std::map<uint64_t, std::vector<uint8_t>> pds;
+    {
+        std::lock_guard<std::recursive_mutex> lk(g_mx);
         if (g_queue.empty() && g_reload.empty()) return;
 #ifndef SLOTMOG_RELEASE
         std::vector<Cmd> q;
@@ -1042,12 +1033,10 @@ void __fastcall hk_ReloadProc(uint8_t* system, void** worldRef) {
             sscanf(c.args.c_str(), "%d %127s", &slot, guid);
             if (c.op == "slot" && slot >= 0 && guid[0]) SetSlotLook(c.h, slot, guid);
             else if (c.op == "unslot" && slot >= 0) ClearSlotLook(c.h, slot);
-            else if (c.op == "psave" && guid[0]) SavePreset(c.h, guid);
-            else if (c.op == "pload" && guid[0]) LoadPreset(c.h, guid);
             else if (c.op == "clearall") {
                 std::vector<SlotKey> live;
                 for (auto& [k, item] : g_seen) live.push_back(k);
-                g_slots.clear(); SaveLooks();
+                g_slots.clear();
                 for (auto& k : live) { SyncSlotNowSEH(k.first, k.second); g_reload.insert(k.first); g_pdSlots[k.first].push_back((uint8_t)k.second); }
             }
             else if (c.op == "reload") g_reload.insert(c.h);
@@ -1111,13 +1100,21 @@ DWORD WINAPI Init(LPVOID) {
         MH_RemoveHook(MH_ALL_HOOKS);
         return 0;
     }
+    if (!save_looks::Install(g_base, &CaptureLooks, &RestoreLooks, &Log)) {
+        Log("per-save: hook setup failed");
+        MH_RemoveHook(MH_ALL_HOOKS);
+        return 0;
+    }
     ui::Install(&Log, g_dir);
 #if defined(SLOTMOG_NOESIS_PROBE) && !defined(SLOTMOG_RELEASE)
     noesis_probe::Install(g_base, &Log);
 #endif
-    if (MH_EnableHook(MH_ALL_HOOKS) != MH_OK) { Log("enable hooks failed"); return 0; }
+    if (MH_EnableHook(MH_ALL_HOOKS) != MH_OK) {
+        save_looks::DisableSessionHook();
+        Log("enable hooks failed");
+        return 0;
+    }
     Log("hooks enabled");
-    { std::lock_guard<std::recursive_mutex> lk(g_mx); LoadLooks(); }
 #ifndef SLOTMOG_RELEASE
     g_cmdThread = CreateThread(nullptr, 0, CmdThread, nullptr, 0, nullptr);
 #endif
@@ -1129,6 +1126,10 @@ DWORD WINAPI Init(LPVOID) {
 #ifndef SLOTMOG_RELEASE
 // for unloading it while the game runs
 extern "C" __declspec(dllexport) DWORD WINAPI SlotmogShutdown(LPVOID) {
+    if (!save_looks::DisableSessionHook()) {
+        Log("per-save: session hook is stuck");
+        return 0;
+    }
     g_quit = true;
     if (g_cmdThread) { WaitForSingleObject(g_cmdThread, 2000); CloseHandle(g_cmdThread); g_cmdThread = nullptr; }
     MH_DisableHook(MH_ALL_HOOKS);
