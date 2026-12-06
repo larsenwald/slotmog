@@ -58,6 +58,23 @@ const char *strData(GameStr const &s)
 	return s.cap > 15 ? s.ptr : s.buf;
 }
 
+// pool take 0x40399c0, pool return 0x4039a80
+struct GameList {
+	void **data;
+	uint32_t cap, count;
+};
+
+void enlarge(GameList &list, uint32_t cap)
+{
+	const auto data = static_cast<void **>(GAlloc(cap * sizeof(void *)));
+	memset(data, 0, cap * sizeof(void *));
+	if (list.count) memcpy(data, list.data, list.count * sizeof(void *));
+	void **old = list.data;
+	list.data = data;
+	list.cap = cap;
+	if (old) GFree(old);
+}
+
 // +8 set = writing. slot 1 writes bytes, slot 2 reads
 bool isWriting(void *stream)
 {
@@ -131,6 +148,81 @@ void *const kTextTable[] = {(void *)&textDelete, (void *)&textTransfer, (void *)
 TextMessage *newText()
 {
 	return new TextMessage{kTextTable, MsgId, {4, 1}, 0, {}, {}, false};
+}
+
+// pool for one message id. ring of idle ones (first = next, -1 = empty) plus the ones in use
+struct Pool {
+	TextMessage *model; // cloned when we run out
+	uint64_t growBy;
+	GameList idle;
+	int32_t first, next;
+	GameList used;
+};
+static_assert(offsetof(Pool, first) == 0x20 && offsetof(Pool, used) == 0x28 && sizeof(Pool) == 0x38, "pool layout");
+
+struct Registry {
+	void *table;
+	GameList pools;
+	uint64_t unused;
+	CRITICAL_SECTION lock;
+};
+static_assert(offsetof(Registry, lock) == 0x20, "registry layout");
+Pool *poolOf(Registry *r, uint32_t id)
+{
+	return id < r->pools.count && r->pools.data ? static_cast<Pool *>(r->pools.data[id]) : nullptr;
+}
+
+// network thread, has to be done before the peer runs its protocols
+bool registerMessage(Registry *r)
+{
+	bool ours = true;
+	EnterCriticalSection(&r->lock);
+	if (r->pools.cap <= MsgId) enlarge(r->pools, MsgId + 1);
+	while (r->pools.count <= MsgId) r->pools.data[r->pools.count++] = nullptr; // count ends at 400, SE adds 400 after us
+	if (Pool *pool = poolOf(r, MsgId)) {
+		if (pool->model->table != kTextTable) {
+#ifdef SLOTMOG_RELEASE
+			ours = false; // some other mod has this id
+#else
+			pool->model = newText(); // leftover from an unloaded dev build
+			pool->idle.count = pool->used.count = 0;
+			pool->first = -1;
+			pool->next = 0;
+#endif
+		}
+	} else {
+		pool = static_cast<Pool *>(GAlloc(sizeof(Pool)));
+		*pool = {};
+		pool->model = newText();
+		pool->growBy = 1;
+		pool->first = -1;
+		r->pools.data[MsgId] = pool;
+	}
+	LeaveCriticalSection(&r->lock);
+	return ours;
+}
+
+// grab one from the pool. game returns it after sending
+TextMessage *takeText(Registry *r)
+{
+	TextMessage *m = nullptr;
+	EnterCriticalSection(&r->lock);
+	if (Pool *pool = poolOf(r, MsgId)) {
+		if (pool->idle.count) {
+			m = static_cast<TextMessage *>(pool->idle.data[pool->first]);
+			pool->first = (pool->first + 1) % (int32_t)pool->idle.cap;
+			if (--pool->idle.count == 0) {
+				pool->first = -1;
+				pool->next = 0;
+			}
+		} else {
+			m = newText();
+		}
+		if (pool->used.count == pool->used.cap) enlarge(pool->used, pool->used.cap ? pool->used.cap * 2 : 4);
+		pool->used.data[pool->used.count++] = m;
+	}
+	LeaveCriticalSection(&r->lock);
+	return m;
 }
 
 }
