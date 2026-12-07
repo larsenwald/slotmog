@@ -20,13 +20,20 @@ namespace
 {
 
 // offsets for 4.1.1.7854485
-constexpr uintptr_t RVA_AllocGet = 0x40ea530; // ls::GlobalAllocator::Get()
-constexpr uintptr_t RVA_Alloc = 0x41704e0;    // Alloc(allocator, size, pool, 0, alignment)
-constexpr uintptr_t RVA_Free = 0x41705c0;     // Free(allocator, ptr)
-constexpr size_t OFF_Protocols = 0x330;       // AbstractPeer: list of Handler* { data, u32 cap, u32 count }
-constexpr size_t OFF_ConnectBuild = 0x40;     // ClientConnectMessage: STDString Build
-constexpr int VT_SendSingle = 24;             // AbstractPeer::SendMessageSinglePeer(peerId, msg)
-constexpr uint32_t MsgId = 399;               // vanilla stops at 325, SE uses 400
+constexpr uintptr_t RVA_gEoCClient = 0x5fdb270;    // ecl::EoCClient*; +0x98 GameClient*
+constexpr uintptr_t RVA_gEoCServer = 0x5ff13f0;    // esv::EoCServer*; +0xa8 GameServer*
+constexpr uintptr_t RVA_PeerPreUpdate = 0x402f9f0; // net::AbstractPeer::PreUpdate(peer, GameTime const*): runs the protocols
+constexpr uintptr_t RVA_VT_GameClient = 0x55f6f78; // net::GameClient vtable
+constexpr uintptr_t RVA_VT_GameServer = 0x57ebfd8; // net::GameServer vtable
+constexpr uintptr_t RVA_AllocGet = 0x40ea530;      // ls::GlobalAllocator::Get()
+constexpr uintptr_t RVA_Alloc = 0x41704e0;         // Alloc(allocator, size, pool, 0, alignment)
+constexpr uintptr_t RVA_Free = 0x41705c0;          // Free(allocator, ptr)
+constexpr size_t OFF_Factory = 0x238;              // AbstractPeer: Registry*
+constexpr size_t OFF_Protocols = 0x330;            // AbstractPeer: list of Handler* { data, u32 cap, u32 count }
+constexpr size_t OFF_HostPeerId = 0x418;           // host's peer id
+constexpr size_t OFF_ConnectBuild = 0x40;          // ClientConnectMessage: STDString Build
+constexpr int VT_SendSingle = 24;                  // AbstractPeer::SendMessageSinglePeer(peerId, msg)
+constexpr uint32_t MsgId = 399;                    // vanilla stops at 325, SE uses 400
 constexpr uint32_t MsgClientConnect = 6;
 constexpr uint32_t Magic = 0x31474d53; // "SMG1"
 constexpr uint32_t MaxPayload = 1u << 20;
@@ -186,8 +193,7 @@ std::vector<Packet> g_inbox;  // game thread drains
 std::set<int> g_peers;        // host: who has slotmog
 std::set<int> g_wantFull;     // host: who needs the full list
 bool g_hostReady = false;     // peer: host has slotmog
-void **g_ccSlot = nullptr;
-void *o_CCSerialize = nullptr;
+bool g_disabled = false;
 
 int peerOf(void *context)
 {
@@ -350,6 +356,109 @@ TextMessage *takeText(Registry *r)
 	return m;
 }
 
+void send(uint8_t *peer, int to, std::string const &bytes)
+{
+	auto f = *reinterpret_cast<Registry **>(peer + OFF_Factory);
+	TextMessage *m = takeText(f);
+	if (!m) {
+		g_cb.log("net: no message to send");
+		return;
+	}
+	m->payload = bytes;
+	m->valid = true;
+	using Send_t = void(__fastcall *)(void *peer, int peerId, void *msg);
+	(*reinterpret_cast<Send_t **>(peer))[VT_SendSingle](peer, to, m);
+}
+
+void peerWork(uint8_t *peer)
+{
+	auto vt = *reinterpret_cast<uintptr_t *>(peer) - g_base;
+	bool server = vt == RVA_VT_GameServer;
+	if (!server && vt != RVA_VT_GameClient) return;
+	auto f = *reinterpret_cast<Registry **>(peer + OFF_Factory);
+	if (!f || f->pools.count <= MsgClientConnect) return;       // not ready
+	if (server && *reinterpret_cast<uint8_t *>(peer + 0x2a2)) { // our server is up so we're the host
+		std::lock_guard<std::mutex> lk(g_mx);
+		if (g_hostReady) {
+			g_cb.log("net: hosting our own game now");
+			g_hostReady = false;
+		}
+	}
+	if (!poolOf(f, MsgId) || !hasOurProtocol(peer)) {
+		if (!registerMessage(f)) {
+			g_disabled = true;
+			g_cb.log("net: message id %u already used, sync off", MsgId);
+			return;
+		}
+		if (!hasOurProtocol(peer)) addProtocol(peer, server);
+		g_cb.log("net: ready on the %s connection", server ? "host" : "player");
+	}
+	std::vector<Packet> out;
+	{
+		std::lock_guard<std::mutex> lk(g_mx);
+		if (g_outbox.empty()) return;
+		std::vector<Packet> keep;
+		for (auto &p : g_outbox) (p.toServerSide == server ? out : keep).push_back(std::move(p));
+		g_outbox.swap(keep);
+	}
+	int host = server ? 0 : *reinterpret_cast<int32_t *>(peer + OFF_HostPeerId);
+	for (auto &p : out) send(peer, server ? p.peer : host, p.bytes);
+}
+
+bool peerWorkSEH(uint8_t *peer)
+{
+	__try {
+		peerWork(peer);
+		return true;
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+		return false;
+	}
+}
+
+using PeerPreUpdate_t = void(__fastcall *)(uint8_t *peer, void *time);
+PeerPreUpdate_t o_PeerPreUpdate = nullptr;
+void __fastcall hk_PeerPreUpdate(uint8_t *peer, void *time)
+{
+	if (!g_disabled && !peerWorkSEH(peer)) {
+		g_disabled = true;
+		g_cb.log("net: crashed, sync off");
+	}
+	o_PeerPreUpdate(peer, time);
+}
+
+}
+
+bool Install(uintptr_t base, Callbacks const &cb)
+{
+	g_base = base;
+	g_cb = cb;
+	snprintf(g_suffix, sizeof g_suffix, "%s%08lx", Marker, (unsigned long)(GetTickCount() ^ (GetCurrentProcessId() << 12)));
+	if (MH_CreateHook(reinterpret_cast<void *>(base + RVA_PeerPreUpdate), (void *)&hk_PeerPreUpdate, (void **)&o_PeerPreUpdate) != MH_OK) {
+		cb.log("net: hook failed");
+		return false;
+	}
+	return true;
+}
+
+void Shutdown()
+{
+	// dev unload: remove our protocol everywhere, code's about to disappear
+	for (uintptr_t rva : {RVA_gEoCClient, RVA_gEoCServer}) {
+		__try {
+			auto eoc = *reinterpret_cast<uint8_t **>(g_base + rva);
+			auto peer = eoc ? *reinterpret_cast<uint8_t **>(eoc + (rva == RVA_gEoCClient ? 0x98 : 0xa8)) : nullptr;
+			if (!peer) continue;
+			auto buf = *reinterpret_cast<Handler ***>(peer + OFF_Protocols);
+			auto &size = *reinterpret_cast<uint32_t *>(peer + OFF_Protocols + 12);
+			for (uint32_t i = 0; i < size; i++)
+				if (buf[i] && buf[i]->table == kHandlerTable) {
+					memmove(buf + i, buf + i + 1, (size - i - 1) * sizeof(void *));
+					size--;
+					i--;
+				}
+		} __except (EXCEPTION_EXECUTE_HANDLER) {
+		}
+	}
 }
 
 }
