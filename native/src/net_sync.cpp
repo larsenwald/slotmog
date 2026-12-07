@@ -23,6 +23,8 @@ namespace
 constexpr uintptr_t RVA_AllocGet = 0x40ea530; // ls::GlobalAllocator::Get()
 constexpr uintptr_t RVA_Alloc = 0x41704e0;    // Alloc(allocator, size, pool, 0, alignment)
 constexpr uintptr_t RVA_Free = 0x41705c0;     // Free(allocator, ptr)
+constexpr size_t OFF_Protocols = 0x330;       // AbstractPeer: list of Handler* { data, u32 cap, u32 count }
+constexpr size_t OFF_ConnectBuild = 0x40;     // ClientConnectMessage: STDString Build
 constexpr int VT_SendSingle = 24;             // AbstractPeer::SendMessageSinglePeer(peerId, msg)
 constexpr uint32_t MsgId = 399;               // vanilla stops at 325, SE uses 400
 constexpr uint32_t MsgClientConnect = 6;
@@ -31,6 +33,7 @@ constexpr uint32_t MaxPayload = 1u << 20;
 constexpr char Marker[] = " Slotmog_1_";
 
 uintptr_t g_base = 0;
+Callbacks g_cb{};
 char g_suffix[32]; // marker + nonce, so we can spot our own local connection
 
 void *GAlloc(size_t n)
@@ -172,6 +175,99 @@ Pool *poolOf(Registry *r, uint32_t id)
 	return id < r->pools.count && r->pools.data ? static_cast<Pool *>(r->pools.data[id]) : nullptr;
 }
 
+struct Packet {
+	bool toServerSide;
+	int peer;
+	std::string bytes;
+}; // toServerSide = sent by our server peer
+std::mutex g_mx;
+std::vector<Packet> g_outbox; // network thread drains
+std::vector<Packet> g_inbox;  // game thread drains
+std::set<int> g_peers;        // host: who has slotmog
+std::set<int> g_wantFull;     // host: who needs the full list
+bool g_hostReady = false;     // peer: host has slotmog
+void **g_ccSlot = nullptr;
+void *o_CCSerialize = nullptr;
+
+int peerOf(void *context)
+{
+	return *reinterpret_cast<int32_t *>(context) >> 16;
+}
+
+void receive(bool server, int peer, std::string const &bytes)
+{
+	if (bytes.empty()) return;
+	std::lock_guard<std::mutex> lk(g_mx);
+	if (server) {
+		if (!g_peers.count(peer)) {
+			g_cb.log("net: peer %d never said hello", peer);
+			return;
+		}
+		if (bytes[0] == 'R') {
+			g_wantFull.insert(peer);
+			return;
+		}
+	} else if (bytes[0] == 'H') {
+		if (!g_hostReady) g_cb.log("net: host has mod");
+		g_hostReady = true;
+		g_outbox.push_back({false, 0, "R"});
+		return;
+	}
+	g_inbox.push_back({server, peer, bytes});
+}
+
+void onClientConnect(int peer, void *msg)
+{
+	auto &build = *reinterpret_cast<GameStr *>(reinterpret_cast<uint8_t *>(msg) + OFF_ConnectBuild);
+	std::string b(strData(build), build.size);
+	std::lock_guard<std::mutex> lk(g_mx);
+	g_peers.erase(peer);
+	g_wantFull.erase(peer);
+	auto at = b.find(Marker);
+	if (at == std::string::npos) {
+		g_cb.log("net: peer %d joined, no mod", peer);
+		return;
+	}
+	if (b.find(g_suffix) != std::string::npos) return; // that's us
+	g_peers.insert(peer);
+	g_outbox.push_back({true, peer, "H"});
+	g_cb.log("net: peer %d joined, has mod", peer);
+}
+
+// handlers see every message on the peer, so one per connection
+struct Handler {
+	void *const *table;
+	void *peer;
+	bool server;
+};
+
+void *__fastcall handlerDelete(Handler *h, uint32_t flags)
+{
+	if (flags & 1) delete h;
+	return h;
+}
+int __fastcall handlerMessage(Handler *h, void *, void *context, void *msg)
+{
+	if (idOf(msg) == MsgId) {
+		auto text = static_cast<TextMessage *>(msg);
+		if (text->valid) receive(h->server, h->server ? peerOf(context) : 0, text->payload);
+		return 1; // ours
+	}
+	if (h->server && idOf(msg) == MsgClientConnect) onClientConnect(peerOf(context), msg);
+	return 0; // pass everything else on
+}
+int __fastcall handlerUpdate(Handler *, void *)
+{
+	return 1;
+}
+void __fastcall handlerIdle(Handler *) {}
+
+void *const kHandlerTable[] = {
+    (void *)&handlerDelete, (void *)&handlerMessage,
+    (void *)&handlerUpdate, (void *)&handlerUpdate,                  // pre/post update
+    (void *)&handlerIdle, (void *)&handlerIdle, (void *)&handlerIdle // add, remove, reset
+};
+
 // network thread, has to be done before the peer runs its protocols
 bool registerMessage(Registry *r)
 {
@@ -200,6 +296,35 @@ bool registerMessage(Registry *r)
 	}
 	LeaveCriticalSection(&r->lock);
 	return ours;
+}
+
+bool hasOurProtocol(uint8_t *peer)
+{
+	auto buf = *reinterpret_cast<Handler ***>(peer + OFF_Protocols);
+	uint32_t size = *reinterpret_cast<uint32_t *>(peer + OFF_Protocols + 12);
+	for (uint32_t i = 0; i < size; i++)
+		if (buf[i] && buf[i]->table == kHandlerTable) return true;
+	return false;
+}
+
+void addProtocol(uint8_t *peer, bool server)
+{
+	auto &buf = *reinterpret_cast<Handler ***>(peer + OFF_Protocols);
+	auto &cap = *reinterpret_cast<uint32_t *>(peer + OFF_Protocols + 8);
+	auto &size = *reinterpret_cast<uint32_t *>(peer + OFF_Protocols + 12);
+	if (size == cap) {
+		uint32_t ncap = cap ? cap * 2 : 8;
+		auto nb = static_cast<Handler **>(GAlloc(ncap * sizeof(void *)));
+		memcpy(nb, buf, size * sizeof(void *));
+		auto old = buf;
+		buf = nb;
+		cap = ncap;
+		if (old) GFree(old);
+	}
+	auto p = new Handler{kHandlerTable, peer, server};
+	memmove(buf + 1, buf, size * sizeof(void *)); // front, need to see joins
+	buf[0] = p;
+	size++;
 }
 
 // grab one from the pool. game returns it after sending
