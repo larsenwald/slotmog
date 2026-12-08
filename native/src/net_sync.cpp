@@ -471,6 +471,48 @@ void __fastcall hk_CCSerialize(void *msg, void *stream)
 	reinterpret_cast<CCSerialize_t>(o_CCSerialize)(msg, stream);
 }
 
+std::string clean(std::string s)
+{
+	for (auto &c : s)
+		if (c == '\t' || c == '\n' || c == '\r') c = ' ';
+	return s;
+}
+std::string line(uint64_t a, uint64_t b, int slot, int flag, std::string const &tmpl, std::string const &name)
+{
+	char head[96];
+	snprintf(head, sizeof head, "%016llx %016llx %d %d ", (unsigned long long)a, (unsigned long long)b, slot, flag);
+	return head + (tmpl.empty() ? std::string("-") : clean(tmpl)) + "\t" + clean(name) + "\n";
+}
+bool parseLine(std::string const &line, uint64_t &a, uint64_t &b, int &slot, int &flag, std::string &tmpl, std::string &name)
+{
+	unsigned long long x, y;
+	char t[128] = {};
+	if (sscanf(line.c_str(), "%llx %llx %d %d %127s", &x, &y, &slot, &flag, t) != 5) return false;
+	a = x;
+	b = y;
+	tmpl = strcmp(t, "-") ? t : "";
+	auto tab = line.find('\t');
+	name = tab == std::string::npos ? "" : line.substr(tab + 1);
+	return slot >= 0 && slot < 64;
+}
+template <class F>
+void forLines(std::string const &bytes, F f)
+{
+	size_t at = bytes.find('\n');
+	while (at != std::string::npos && at + 1 < bytes.size()) {
+		size_t end = bytes.find('\n', at + 1);
+		if (end == std::string::npos) end = bytes.size();
+		f(bytes.substr(at + 1, end - at - 1));
+		at = end;
+	}
+}
+std::string fullPayload()
+{
+	std::string s = "F\n";
+	for (auto const &r : g_cb.snapshot()) s += line(r.uuid[0], r.uuid[1], r.slot, r.hidden ? 1 : 0, r.templateId, r.name);
+	return s;
+}
+
 }
 
 bool Install(uintptr_t base, Callbacks const &cb)
@@ -521,6 +563,58 @@ void Shutdown()
 		} __except (EXCEPTION_EXECUTE_HANDLER) {
 		}
 	}
+}
+
+void Tick(uint32_t rev, bool worldChanged)
+{
+	if (g_disabled) return;
+	std::vector<Packet> in;
+	std::set<int> wantFull;
+	std::vector<int> peers;
+	bool hostReady;
+	{
+		std::lock_guard<std::mutex> lk(g_mx);
+		in.swap(g_inbox);
+		wantFull.swap(g_wantFull);
+		peers.assign(g_peers.begin(), g_peers.end());
+		hostReady = g_hostReady;
+		if (worldChanged && hostReady) g_outbox.push_back({false, 0, "R"});
+	}
+	for (auto &p : in) {
+		if (!p.toServerSide && p.bytes[0] == 'F' && hostReady) {
+			save_looks::Records records;
+			forLines(p.bytes, [&](std::string const &line) {
+				save_looks::Record r{};
+				int hidden = 0;
+				uint64_t a, b;
+				if (!parseLine(line, a, b, r.slot, hidden, r.templateId, r.name)) return;
+				r.uuid[0] = a;
+				r.uuid[1] = b;
+				r.hidden = hidden != 0;
+				if (!r.hidden && r.templateId.empty()) return;
+				records.push_back(std::move(r));
+			});
+			g_cb.log("net: host's list: %zu records", records.size());
+			g_cb.applyFull(records);
+		}
+	}
+	if (peers.empty()) {
+		g_sentRev = rev;
+		return;
+	}
+	bool changed = rev != g_sentRev;
+	if (!changed && wantFull.empty()) return;
+	std::string full = fullPayload();
+	std::lock_guard<std::mutex> lk(g_mx);
+	for (int peer : peers)
+		if (changed || wantFull.count(peer)) g_outbox.push_back({true, peer, full});
+	g_sentRev = rev;
+}
+
+bool IsRemoteClient()
+{
+	std::lock_guard<std::mutex> lk(g_mx);
+	return g_hostReady && !g_disabled;
 }
 
 }

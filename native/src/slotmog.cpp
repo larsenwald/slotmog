@@ -17,10 +17,12 @@
 #include <vector>
 #include <unordered_set>
 #include <set>
+#include <utility>
 #include <intrin.h>
 #include "MinHook.h"
 #include "empty_slots.h"
 #include "save_looks.h"
+#include "net_sync.h"
 #include "ui.h"
 #if defined(SLOTMOG_NOESIS_PROBE) && !defined(SLOTMOG_RELEASE)
 #include "noesis_probe.h"
@@ -93,6 +95,8 @@ using SlotKey = std::pair<uint64_t, int>;               // character handle, slo
 using LookKey = std::pair<Guid, int>;                   // character uuid, slot
 std::map<LookKey, Look> g_slots;
 std::set<LookKey> g_hidden;
+std::atomic<uint32_t> g_rev{ 0 };                       // bump when g_slots or g_hidden change (co-op)
+bool g_netWorldChanged = false;
 std::unordered_map<std::string, uint32_t> g_templateIds; // one FixedString per guid, kept
 struct MenuTarget { uint64_t chr = 0; int slot = -1; };
 MenuTarget g_menuTarget, g_emptyMenuTarget;
@@ -575,6 +579,7 @@ save_looks::Records CaptureLooks() {
 }
 
 void RestoreLooks(save_looks::Records const& records, bool unloading) {
+    if (!unloading && net_sync::IsRemoteClient()) { Log("per-save: not our game, using the host's looks"); return; }
     std::map<LookKey, Look> slots;
     std::set<LookKey> hidden;
     for (auto const& record : records) {
@@ -585,6 +590,7 @@ void RestoreLooks(save_looks::Records const& records, bool unloading) {
     std::lock_guard<std::recursive_mutex> lk(g_mx);
     g_slots.swap(slots);
     g_hidden.swap(hidden);
+    g_rev++;
     if (unloading) {
         g_world = nullptr;
         g_applied.clear();
@@ -617,6 +623,7 @@ void SetSlotLook(uint64_t chr, int slot, std::string const& guid, std::string co
     if (!UuidOf(chr, g)) { Log("slot %d of %016llx: not a character with a uuid", slot, chr); return; }
     if (!ResolveLookSEH(l)) { Log("slot %d of %016llx: template %s not found", slot, chr, guid.c_str()); return; }
     g_slots[{ g, slot }] = l;
+    g_rev++;
     Log("slot %d of %016llx: look %s", slot, chr, guid.c_str());
     SyncSlotNowSEH(chr, slot);
     g_reload.insert(chr);
@@ -625,7 +632,10 @@ void SetSlotLook(uint64_t chr, int slot, std::string const& guid, std::string co
 
 void ClearSlotLook(uint64_t chr, int slot) {
     Guid g;
-    if (UuidOf(chr, g) && g_slots.erase({ g, slot })) Log("slot %d of %016llx: look removed", slot, chr);
+    if (UuidOf(chr, g) && g_slots.erase({ g, slot })) {
+        g_rev++;
+        Log("slot %d of %016llx: look removed", slot, chr);
+    }
     SyncSlotNowSEH(chr, slot);
     g_reload.insert(chr);
     g_pdSlots[chr].push_back((uint8_t)slot);
@@ -636,9 +646,51 @@ void SetSlotHidden(uint64_t chr, int slot, bool hide) {
     if (!UuidOf(chr, g)) return;
     bool changed = hide ? g_hidden.insert({ g, slot }).second : g_hidden.erase({ g, slot }) > 0;
     if (!changed) return;
+    g_rev++;
     Log("slot %d of %016llx: %s", slot, chr, hide ? "hidden" : "shown");
     g_reload.insert(chr);
     g_pdSlots[chr].push_back((uint8_t)slot);
+}
+
+// by uuid, only ones we've seen this session
+std::map<Guid, uint64_t> LiveCharacters() {
+    std::map<Guid, uint64_t> out;
+    for (auto& [k, item] : g_seen) { Guid g; if (UuidOf(k.first, g)) out[g] = k.first; }
+    return out;
+}
+
+// refresh whatever's different between the two lists
+void RefreshChanged(std::map<LookKey, Look> const& oldSlots, std::set<LookKey> const& oldHidden) {
+    std::set<LookKey> changed;
+    for (auto& [k, l] : oldSlots) { auto it = g_slots.find(k); if (it == g_slots.end() || it->second.guid != l.guid) changed.insert(k); }
+    for (auto& [k, l] : g_slots) if (!oldSlots.count(k)) changed.insert(k);
+    for (auto& k : oldHidden) if (!g_hidden.count(k)) changed.insert(k);
+    for (auto& k : g_hidden) if (!oldHidden.count(k)) changed.insert(k);
+    if (changed.empty()) return;
+    auto live = LiveCharacters();
+    for (auto& k : changed) {
+        auto it = live.find(k.first);
+        if (it == live.end()) continue;   // not on screen, will be picked up when it's built
+        SyncSlotNowSEH(it->second, k.second);
+        g_reload.insert(it->second);
+        g_pdSlots[it->second].push_back((uint8_t)k.second);
+    }
+}
+
+// peer: take the host's list
+void ApplyHostList(save_looks::Records const& records) {
+    std::map<LookKey, Look> slots;
+    std::set<LookKey> hidden;
+    for (auto const& r : records) {
+        const LookKey key{ { r.uuid[0], r.uuid[1] }, r.slot };
+        if (r.hidden) hidden.insert(key);
+        else slots.insert_or_assign(key, Look{ r.templateId, r.name });
+    }
+    std::lock_guard<std::recursive_mutex> lk(g_mx);
+    auto oldSlots = std::move(g_slots); auto oldHidden = std::move(g_hidden);
+    g_slots = std::move(slots); g_hidden = std::move(hidden);
+    g_rev++;
+    RefreshChanged(oldSlots, oldHidden);
 }
 
 bool RestoreAllLockedSEH() {
@@ -1020,6 +1072,7 @@ void __fastcall hk_ReloadProc(uint8_t* system, void** worldRef) {
         if (g_world != *worldRef) {   // new world, all handles are dead
             Log("client world %p", *worldRef);
             g_world = *worldRef;
+            g_netWorldChanged = true;
             g_applied.clear(); g_seen.clear(); g_names.clear();
             g_menuTarget = {}; g_emptyMenuTarget = {};
             g_reload.clear(); g_pdSlots.clear();
@@ -1028,7 +1081,11 @@ void __fastcall hk_ReloadProc(uint8_t* system, void** worldRef) {
         }
     }
     o_ReloadProc(system, worldRef);
-    if (*worldRef && g_world == *worldRef) UpdatePanel();
+    if (*worldRef && g_world == *worldRef) {
+        UpdatePanel();
+        bool wc = std::exchange(g_netWorldChanged, false);
+        net_sync::Tick(g_rev, wc);
+    }
     std::vector<uint64_t> rl;
     std::map<uint64_t, std::vector<uint8_t>> pds;
     {
@@ -1046,6 +1103,7 @@ void __fastcall hk_ReloadProc(uint8_t* system, void** worldRef) {
                 std::vector<SlotKey> live;
                 for (auto& [k, item] : g_seen) live.push_back(k);
                 g_slots.clear();
+                g_rev++;
                 for (auto& k : live) { SyncSlotNowSEH(k.first, k.second); g_reload.insert(k.first); g_pdSlots[k.first].push_back((uint8_t)k.second); }
             }
             else if (c.op == "reload") g_reload.insert(c.h);
@@ -1114,6 +1172,8 @@ DWORD WINAPI Init(LPVOID) {
         MH_RemoveHook(MH_ALL_HOOKS);
         return 0;
     }
+    if (!net_sync::Install(g_base, { &CaptureLooks, &ApplyHostList, &Log }))
+        Log("net: co-op sync unavailable");
     ui::Install(&Log, g_dir);
 #if defined(SLOTMOG_NOESIS_PROBE) && !defined(SLOTMOG_RELEASE)
     noesis_probe::Install(g_base, &Log);
@@ -1139,6 +1199,7 @@ extern "C" __declspec(dllexport) DWORD WINAPI SlotmogShutdown(LPVOID) {
         Log("per-save: session hook is stuck");
         return 0;
     }
+    net_sync::Shutdown();
     g_quit = true;
     if (g_cmdThread) { WaitForSingleObject(g_cmdThread, 2000); CloseHandle(g_cmdThread); g_cmdThread = nullptr; }
     MH_DisableHook(MH_ALL_HOOKS);
