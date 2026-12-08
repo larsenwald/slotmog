@@ -20,20 +20,21 @@ namespace
 {
 
 // offsets for 4.1.1.7854485
-constexpr uintptr_t RVA_gEoCClient = 0x5fdb270;    // ecl::EoCClient*; +0x98 GameClient*
-constexpr uintptr_t RVA_gEoCServer = 0x5ff13f0;    // esv::EoCServer*; +0xa8 GameServer*
-constexpr uintptr_t RVA_PeerPreUpdate = 0x402f9f0; // net::AbstractPeer::PreUpdate(peer, GameTime const*): runs the protocols
-constexpr uintptr_t RVA_VT_GameClient = 0x55f6f78; // net::GameClient vtable
-constexpr uintptr_t RVA_VT_GameServer = 0x57ebfd8; // net::GameServer vtable
-constexpr uintptr_t RVA_AllocGet = 0x40ea530;      // ls::GlobalAllocator::Get()
-constexpr uintptr_t RVA_Alloc = 0x41704e0;         // Alloc(allocator, size, pool, 0, alignment)
-constexpr uintptr_t RVA_Free = 0x41705c0;          // Free(allocator, ptr)
-constexpr size_t OFF_Factory = 0x238;              // AbstractPeer: Registry*
-constexpr size_t OFF_Protocols = 0x330;            // AbstractPeer: list of Handler* { data, u32 cap, u32 count }
-constexpr size_t OFF_HostPeerId = 0x418;           // host's peer id
-constexpr size_t OFF_ConnectBuild = 0x40;          // ClientConnectMessage: STDString Build
-constexpr int VT_SendSingle = 24;                  // AbstractPeer::SendMessageSinglePeer(peerId, msg)
-constexpr uint32_t MsgId = 399;                    // vanilla stops at 325, SE uses 400
+constexpr uintptr_t RVA_gEoCClient = 0x5fdb270;       // ecl::EoCClient*; +0x98 GameClient*
+constexpr uintptr_t RVA_gEoCServer = 0x5ff13f0;       // esv::EoCServer*; +0xa8 GameServer*
+constexpr uintptr_t RVA_PeerPreUpdate = 0x402f9f0;    // net::AbstractPeer::PreUpdate(peer, GameTime const*): runs the protocols
+constexpr uintptr_t RVA_VT_GameClient = 0x55f6f78;    // net::GameClient vtable
+constexpr uintptr_t RVA_VT_GameServer = 0x57ebfd8;    // net::GameServer vtable
+constexpr uintptr_t RVA_VT_ClientConnect = 0x5551d28; // eocnet::ClientConnectMessage vtable (slot 1 = Serialize)
+constexpr uintptr_t RVA_AllocGet = 0x40ea530;         // ls::GlobalAllocator::Get()
+constexpr uintptr_t RVA_Alloc = 0x41704e0;            // Alloc(allocator, size, pool, 0, alignment)
+constexpr uintptr_t RVA_Free = 0x41705c0;             // Free(allocator, ptr)
+constexpr size_t OFF_Factory = 0x238;                 // AbstractPeer: Registry*
+constexpr size_t OFF_Protocols = 0x330;               // AbstractPeer: list of Handler* { data, u32 cap, u32 count }
+constexpr size_t OFF_HostPeerId = 0x418;              // host's peer id
+constexpr size_t OFF_ConnectBuild = 0x40;             // ClientConnectMessage: STDString Build
+constexpr int VT_SendSingle = 24;                     // AbstractPeer::SendMessageSinglePeer(peerId, msg)
+constexpr uint32_t MsgId = 399;                       // vanilla stops at 325, SE uses 400
 constexpr uint32_t MsgClientConnect = 6;
 constexpr uint32_t Magic = 0x31474d53; // "SMG1"
 constexpr uint32_t MaxPayload = 1u << 20;
@@ -188,12 +189,16 @@ struct Packet {
 	std::string bytes;
 }; // toServerSide = sent by our server peer
 std::mutex g_mx;
-std::vector<Packet> g_outbox; // network thread drains
-std::vector<Packet> g_inbox;  // game thread drains
-std::set<int> g_peers;        // host: who has slotmog
-std::set<int> g_wantFull;     // host: who needs the full list
-bool g_hostReady = false;     // peer: host has slotmog
+std::vector<Packet> g_outbox;    // network thread drains
+std::vector<Packet> g_inbox;     // game thread drains
+std::set<int> g_peers;           // host: who has slotmog
+std::set<int> g_wantFull;        // host: who needs the full list
+bool g_hostReady = false;        // peer: host has slotmog
+uint32_t g_sentRev = 0xffffffff; // host: last rev we sent
 bool g_disabled = false;
+std::set<void *> g_hookedPeers;
+void **g_ccSlot = nullptr;
+void *o_CCSerialize = nullptr;
 
 int peerOf(void *context)
 {
@@ -426,6 +431,46 @@ void __fastcall hk_PeerPreUpdate(uint8_t *peer, void *time)
 	o_PeerPreUpdate(peer, time);
 }
 
+// tack our marker onto the build string when joining
+using CCSerialize_t = void(__fastcall *)(void *msg, void *stream);
+void appendMarker(GameStr &s)
+{
+	if (strstr(strData(s), Marker)) return;
+	size_t add = strlen(g_suffix), need = s.size + add;
+	if (need <= s.cap) {
+		memcpy(const_cast<char *>(strData(s)) + s.size, g_suffix, add + 1);
+	} else {
+		auto nb = static_cast<char *>(GAlloc(need + 1));
+		memcpy(nb, strData(s), s.size);
+		memcpy(nb + s.size, g_suffix, add + 1);
+		if (s.cap > 15) GFree(s.ptr);
+		s.ptr = nb;
+		s.cap = (uint32_t)need;
+	}
+	s.size = (uint32_t)need;
+}
+bool appendMarkerSEH(void *msg)
+{
+	__try {
+		appendMarker(*reinterpret_cast<GameStr *>(reinterpret_cast<uint8_t *>(msg) + OFF_ConnectBuild));
+		return true;
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+		return false;
+	}
+}
+void __fastcall hk_CCSerialize(void *msg, void *stream)
+{
+	if (isWriting(stream) && !g_disabled) {
+		{
+			std::lock_guard<std::mutex> lk(g_mx); // new connection, need a new hello
+			if (g_hostReady) g_cb.log("net: new connection");
+			g_hostReady = false;
+		}
+		if (!appendMarkerSEH(msg)) g_cb.log("net: no room in the join message");
+	}
+	reinterpret_cast<CCSerialize_t>(o_CCSerialize)(msg, stream);
+}
+
 }
 
 bool Install(uintptr_t base, Callbacks const &cb)
@@ -437,11 +482,28 @@ bool Install(uintptr_t base, Callbacks const &cb)
 		cb.log("net: hook failed");
 		return false;
 	}
+	// patch the vtable instead of the code, SE hooks the same function
+	g_ccSlot = reinterpret_cast<void **>(base + RVA_VT_ClientConnect) + 1;
+	DWORD old;
+	if (!VirtualProtect(g_ccSlot, sizeof(void *), PAGE_READWRITE, &old)) {
+		cb.log("net: vtable protect failed");
+		return false;
+	}
+	o_CCSerialize = *g_ccSlot;
+	*g_ccSlot = (void *)&hk_CCSerialize;
+	VirtualProtect(g_ccSlot, sizeof(void *), old, &old);
 	return true;
 }
 
 void Shutdown()
 {
+	if (g_ccSlot && o_CCSerialize) {
+		DWORD old;
+		if (VirtualProtect(g_ccSlot, sizeof(void *), PAGE_READWRITE, &old)) {
+			*g_ccSlot = o_CCSerialize;
+			VirtualProtect(g_ccSlot, sizeof(void *), old, &old);
+		}
+	}
 	// dev unload: remove our protocol everywhere, code's about to disappear
 	for (uintptr_t rva : {RVA_gEoCClient, RVA_gEoCServer}) {
 		__try {
