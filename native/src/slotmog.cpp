@@ -624,6 +624,7 @@ void SetSlotLook(uint64_t chr, int slot, std::string const& guid, std::string co
     if (!ResolveLookSEH(l)) { Log("slot %d of %016llx: template %s not found", slot, chr, guid.c_str()); return; }
     g_slots[{ g, slot }] = l;
     g_rev++;
+    if (net_sync::IsRemoteClient()) net_sync::SendOp({ { g.first, g.second }, slot, net_sync::Op::Set, guid, name });
     Log("slot %d of %016llx: look %s", slot, chr, guid.c_str());
     SyncSlotNowSEH(chr, slot);
     g_reload.insert(chr);
@@ -635,6 +636,7 @@ void ClearSlotLook(uint64_t chr, int slot) {
     if (UuidOf(chr, g) && g_slots.erase({ g, slot })) {
         g_rev++;
         Log("slot %d of %016llx: look removed", slot, chr);
+        if (net_sync::IsRemoteClient()) net_sync::SendOp({ { g.first, g.second }, slot, net_sync::Op::Clear, {}, {} });
     }
     SyncSlotNowSEH(chr, slot);
     g_reload.insert(chr);
@@ -647,6 +649,7 @@ void SetSlotHidden(uint64_t chr, int slot, bool hide) {
     bool changed = hide ? g_hidden.insert({ g, slot }).second : g_hidden.erase({ g, slot }) > 0;
     if (!changed) return;
     g_rev++;
+    if (net_sync::IsRemoteClient()) net_sync::SendOp({ { g.first, g.second }, slot, hide ? net_sync::Op::Hide : net_sync::Op::Show, {}, {} });
     Log("slot %d of %016llx: %s", slot, chr, hide ? "hidden" : "shown");
     g_reload.insert(chr);
     g_pdSlots[chr].push_back((uint8_t)slot);
@@ -689,6 +692,27 @@ void ApplyHostList(save_looks::Records const& records) {
     std::lock_guard<std::recursive_mutex> lk(g_mx);
     auto oldSlots = std::move(g_slots); auto oldHidden = std::move(g_hidden);
     g_slots = std::move(slots); g_hidden = std::move(hidden);
+    g_rev++;
+    RefreshChanged(oldSlots, oldHidden);
+}
+
+// host: edit from a peer
+void ApplyPeerOp(net_sync::Op const& op, int peer) {
+    std::lock_guard<std::recursive_mutex> lk(g_mx);
+    const LookKey key{ { op.uuid[0], op.uuid[1] }, op.slot };
+    auto oldSlots = g_slots; auto oldHidden = g_hidden;
+    switch (op.kind) {
+    case net_sync::Op::Set: {
+        Look l; l.guid = op.templateId; l.name = op.name; l.resolved = true;
+        if (!ResolveLookSEH(l)) { Log("net: peer %d: template %s not found", peer, op.templateId.c_str()); return; }
+        g_slots[key] = l;
+        break;
+    }
+    case net_sync::Op::Clear: g_slots.erase(key); break;
+    case net_sync::Op::Hide: g_hidden.insert(key); break;
+    case net_sync::Op::Show: g_hidden.erase(key); break;
+    }
+    Log("net: peer %d: slot %d %s", peer, op.slot, op.kind == net_sync::Op::Set ? op.templateId.c_str() : op.kind == net_sync::Op::Clear ? "cleared" : op.kind == net_sync::Op::Hide ? "hidden" : "shown");
     g_rev++;
     RefreshChanged(oldSlots, oldHidden);
 }
@@ -1172,7 +1196,7 @@ DWORD WINAPI Init(LPVOID) {
         MH_RemoveHook(MH_ALL_HOOKS);
         return 0;
     }
-    if (!net_sync::Install(g_base, { &CaptureLooks, &ApplyHostList, &Log }))
+    if (!net_sync::Install(g_base, { &CaptureLooks, &ApplyHostList, &ApplyPeerOp, &Log }))
         Log("net: co-op sync unavailable");
     ui::Install(&Log, g_dir);
 #if defined(SLOTMOG_NOESIS_PROBE) && !defined(SLOTMOG_RELEASE)

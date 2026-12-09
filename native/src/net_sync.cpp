@@ -581,7 +581,18 @@ void Tick(uint32_t rev, bool worldChanged)
 		if (worldChanged && hostReady) g_outbox.push_back({false, 0, "R"});
 	}
 	for (auto &p : in) {
-		if (!p.toServerSide && p.bytes[0] == 'F' && hostReady) {
+		if (p.toServerSide && p.bytes[0] == 'O') {
+			forLines(p.bytes, [&](std::string const &line) {
+				Op op{};
+				int kind = 0;
+				uint64_t a, b;
+				if (!parseLine(line, a, b, op.slot, kind, op.templateId, op.name) || kind < 0 || kind > 3) return;
+				op.uuid[0] = a;
+				op.uuid[1] = b;
+				op.kind = (Op::Kind)kind;
+				g_cb.applyOp(op, p.peer);
+			});
+		} else if (!p.toServerSide && p.bytes[0] == 'F' && hostReady) {
 			save_looks::Records records;
 			forLines(p.bytes, [&](std::string const &line) {
 				save_looks::Record r{};
@@ -615,6 +626,13 @@ bool IsRemoteClient()
 {
 	std::lock_guard<std::mutex> lk(g_mx);
 	return g_hostReady && !g_disabled;
+}
+
+void SendOp(Op const &op)
+{
+	std::string s = "O\n" + line(op.uuid[0], op.uuid[1], op.slot, op.kind, op.templateId, op.name);
+	std::lock_guard<std::mutex> lk(g_mx);
+	if (g_hostReady) g_outbox.push_back({false, 0, s});
 }
 
 }
