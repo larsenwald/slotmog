@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <atomic>
 #include <mutex>
 #include <set>
 #include <string>
@@ -195,7 +196,7 @@ std::set<int> g_peers;           // host: who has slotmog
 std::set<int> g_wantFull;        // host: who needs the full list
 bool g_hostReady = false;        // peer: host has slotmog
 uint32_t g_sentRev = 0xffffffff; // host: last rev we sent
-bool g_disabled = false;
+std::atomic<bool> g_disabled{false};
 std::set<void *> g_hookedPeers;
 void **g_ccSlot = nullptr;
 void *o_CCSerialize = nullptr;
@@ -338,6 +339,23 @@ void addProtocol(uint8_t *peer, bool server)
 	size++;
 }
 
+void removeProtocolSEH(uint8_t *peer)
+{
+	__try {
+		auto vt = *reinterpret_cast<uintptr_t *>(peer) - g_base;
+		if (vt != RVA_VT_GameClient && vt != RVA_VT_GameServer) return;
+		auto buf = *reinterpret_cast<Handler ***>(peer + OFF_Protocols);
+		auto &size = *reinterpret_cast<uint32_t *>(peer + OFF_Protocols + 12);
+		for (uint32_t i = 0; i < size; i++)
+			if (buf[i] && buf[i]->table == kHandlerTable) {
+				memmove(buf + i, buf + i + 1, (size - i - 1) * sizeof(void *));
+				size--;
+				i--;
+			}
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+	}
+}
+
 // grab one from the pool. game returns it after sending
 TextMessage *takeText(Registry *r)
 {
@@ -396,6 +414,10 @@ void peerWork(uint8_t *peer)
 			return;
 		}
 		if (!hasOurProtocol(peer)) addProtocol(peer, server);
+		{
+			std::lock_guard<std::mutex> lk(g_mx);
+			g_hookedPeers.insert(peer);
+		}
 		g_cb.log("net: ready on the %s connection", server ? "host" : "player");
 	}
 	std::vector<Packet> out;
@@ -515,10 +537,24 @@ std::string fullPayload()
 
 }
 
-bool Install(uintptr_t base, Callbacks const &cb)
+bool Install(uintptr_t base, Callbacks const &cb, std::wstring const &dir)
 {
 	g_base = base;
 	g_cb = cb;
+#ifndef SLOTMOG_RELEASE
+	// dev: put "host", "peer" or "all" in a file called nonet to act like you don't have the mod
+	if (FILE *f = _wfopen((dir + L"\\nonet").c_str(), L"r")) {
+		char who[16] = {};
+		fscanf(f, "%15s", who);
+		fclose(f);
+		const char *me = GetModuleHandleW(L"SbieDll.dll") ? "peer" : "host";
+		if (!strcmp(who, "all") || !strcmp(who, me)) {
+			cb.log("net: off (dev switch)");
+			g_disabled = true;
+			return true;
+		}
+	}
+#endif
 	snprintf(g_suffix, sizeof g_suffix, "%s%08lx", Marker, (unsigned long)(GetTickCount() ^ (GetCurrentProcessId() << 12)));
 	if (MH_CreateHook(reinterpret_cast<void *>(base + RVA_PeerPreUpdate), (void *)&hk_PeerPreUpdate, (void **)&o_PeerPreUpdate) != MH_OK) {
 		cb.log("net: hook failed");
@@ -539,6 +575,8 @@ bool Install(uintptr_t base, Callbacks const &cb)
 
 void Shutdown()
 {
+	g_disabled = true; // must be set first or the peer hook puts us straight back
+	Sleep(100);        // wait for any peerWork still running
 	if (g_ccSlot && o_CCSerialize) {
 		DWORD old;
 		if (VirtualProtect(g_ccSlot, sizeof(void *), PAGE_READWRITE, &old)) {
@@ -547,22 +585,12 @@ void Shutdown()
 		}
 	}
 	// dev unload: remove our protocol everywhere, code's about to disappear
-	for (uintptr_t rva : {RVA_gEoCClient, RVA_gEoCServer}) {
-		__try {
-			auto eoc = *reinterpret_cast<uint8_t **>(g_base + rva);
-			auto peer = eoc ? *reinterpret_cast<uint8_t **>(eoc + (rva == RVA_gEoCClient ? 0x98 : 0xa8)) : nullptr;
-			if (!peer) continue;
-			auto buf = *reinterpret_cast<Handler ***>(peer + OFF_Protocols);
-			auto &size = *reinterpret_cast<uint32_t *>(peer + OFF_Protocols + 12);
-			for (uint32_t i = 0; i < size; i++)
-				if (buf[i] && buf[i]->table == kHandlerTable) {
-					memmove(buf + i, buf + i + 1, (size - i - 1) * sizeof(void *));
-					size--;
-					i--;
-				}
-		} __except (EXCEPTION_EXECUTE_HANDLER) {
-		}
+	std::vector<void *> peers;
+	{
+		std::lock_guard<std::mutex> lk(g_mx);
+		peers.assign(g_hookedPeers.begin(), g_hookedPeers.end());
 	}
+	for (void *p : peers) removeProtocolSEH(static_cast<uint8_t *>(p));
 }
 
 void Tick(uint32_t rev, bool worldChanged)

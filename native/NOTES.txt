@@ -1,0 +1,13 @@
+testing co-op with one pc
+-------------------------
+second copy of the game runs in sandboxie, the dll checks for SbieDll.dll to know which one it is (peer or host)
+
+%LOCALAPPDATA%\Slotmog\nonet    put host, peer or all in it and that copy acts like it doesn't have the mod
+%LOCALAPPDATA%\Slotmog\dev_cmd.txt    commands, one per line. gets deleted when it's been read
+    slot <char> <slot> <templateGuid>
+    unslot <char> <slot>
+    clearall
+    reload <char>
+    comps <entity>
+
+always test: join, leave + rejoin, one side without the mod

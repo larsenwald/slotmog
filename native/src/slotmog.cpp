@@ -1196,7 +1196,7 @@ DWORD WINAPI Init(LPVOID) {
         MH_RemoveHook(MH_ALL_HOOKS);
         return 0;
     }
-    if (!net_sync::Install(g_base, { &CaptureLooks, &ApplyHostList, &ApplyPeerOp, &Log }))
+    if (!net_sync::Install(g_base, { &CaptureLooks, &ApplyHostList, &ApplyPeerOp, &Log }, g_dir))
         Log("net: co-op sync unavailable");
     ui::Install(&Log, g_dir);
 #if defined(SLOTMOG_NOESIS_PROBE) && !defined(SLOTMOG_RELEASE)
