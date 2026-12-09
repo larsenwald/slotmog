@@ -614,6 +614,8 @@ void Tick(uint32_t rev, bool worldChanged)
 		return;
 	}
 	bool changed = rev != g_sentRev;
+	static unsigned frames = 0;
+	if (++frames % 200 == 0) changed = true; // sometimes the list just isn't there on the other side
 	if (!changed && wantFull.empty()) return;
 	std::string full = fullPayload();
 	std::lock_guard<std::mutex> lk(g_mx);
