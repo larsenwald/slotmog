@@ -34,6 +34,7 @@ constexpr size_t OFF_Factory = 0x238;                 // AbstractPeer: Registry*
 constexpr size_t OFF_Protocols = 0x330;               // AbstractPeer: list of Handler* { data, u32 cap, u32 count }
 constexpr size_t OFF_HostPeerId = 0x418;              // host's peer id
 constexpr size_t OFF_ConnectBuild = 0x40;             // ClientConnectMessage: STDString Build
+constexpr size_t OFF_ActivePeers = 0x6d8;             // ActivePeerIds, only filled once the join is done
 constexpr int VT_SendSingle = 24;                     // AbstractPeer::SendMessageSinglePeer(peerId, msg)
 constexpr uint32_t MsgId = 399;                       // vanilla stops at 325, SE uses 400
 constexpr uint32_t MsgClientConnect = 6;
@@ -235,6 +236,7 @@ void onClientConnect(int peer, void *msg)
 	std::lock_guard<std::mutex> lk(g_mx);
 	g_peers.erase(peer);
 	g_wantFull.erase(peer);
+	std::erase_if(g_outbox, [&](Packet const &p) { return p.toServerSide && p.peer == peer; });
 	auto at = b.find(Marker);
 	if (at == std::string::npos) {
 		g_cb.log("net: peer %d joined, no mod", peer);
@@ -393,6 +395,16 @@ void send(uint8_t *peer, int to, std::string const &bytes)
 	(*reinterpret_cast<Send_t **>(peer))[VT_SendSingle](peer, to, m);
 }
 
+// Array<int32> { buf, u32 cap, u32 size }
+bool hasPeer(uint8_t *arr, int id)
+{
+	auto buf = *reinterpret_cast<int32_t **>(arr);
+	uint32_t size = *reinterpret_cast<uint32_t *>(arr + 12);
+	for (uint32_t i = 0; i < size && buf; i++)
+		if (buf[i] == id) return true;
+	return false;
+}
+
 void peerWork(uint8_t *peer)
 {
 	auto vt = *reinterpret_cast<uintptr_t *>(peer) - g_base;
@@ -425,7 +437,22 @@ void peerWork(uint8_t *peer)
 		std::lock_guard<std::mutex> lk(g_mx);
 		if (g_outbox.empty()) return;
 		std::vector<Packet> keep;
-		for (auto &p : g_outbox) (p.toServerSide == server ? out : keep).push_back(std::move(p));
+		for (auto &p : g_outbox) {
+			if (p.toServerSide != server) {
+				keep.push_back(std::move(p));
+				continue;
+			}
+			if (server) {
+				// Only send to active peers. Joining ones have to wait, ones that left never come back as active.
+				// If an id gets reused we see the join message first and clear the old entry there.
+				if (!g_peers.count(p.peer)) continue;
+				if (!hasPeer(peer + OFF_ActivePeers, p.peer)) {
+					keep.push_back(std::move(p));
+					continue;
+				}
+			}
+			out.push_back(std::move(p));
+		}
 		g_outbox.swap(keep);
 	}
 	int host = server ? 0 : *reinterpret_cast<int32_t *>(peer + OFF_HostPeerId);
@@ -642,13 +669,14 @@ void Tick(uint32_t rev, bool worldChanged)
 		return;
 	}
 	bool changed = rev != g_sentRev;
-	static unsigned frames = 0;
-	if (++frames % 200 == 0) changed = true; // sometimes the list just isn't there on the other side
 	if (!changed && wantFull.empty()) return;
 	std::string full = fullPayload();
 	std::lock_guard<std::mutex> lk(g_mx);
 	for (int peer : peers)
-		if (changed || wantFull.count(peer)) g_outbox.push_back({true, peer, full});
+		if (changed || wantFull.count(peer)) {
+			std::erase_if(g_outbox, [&](Packet const &p) { return p.toServerSide && p.peer == peer && p.bytes[0] == 'F'; });
+			g_outbox.push_back({true, peer, full});
+		}
 	g_sentRev = rev;
 }
 
