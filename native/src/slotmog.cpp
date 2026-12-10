@@ -30,7 +30,7 @@
 
 namespace {
 
-// addresses for 4.1.1.7854485
+// addresses for 4.1.1.7854485. TODO pattern scan
 #ifdef SLOTMOG_RELEASE
 #define SLOTMOG_FLAVOR "release"
 #else
