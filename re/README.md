@@ -10,4 +10,6 @@ addresses.txt is the flat list of everything that has a name so far.
 needs pefile, capstone, numpy
 
 callers.py and gref.py are written by Claude, I needed something that finds callers without waiting for Ghidra.
-bgdis.py is mine (L). ai/ is answers we got from Claude when we were stuck. Check them before you use them, two out of two were partly wrong.
+bgdis.py and sig.py are mine (L). ai/ is answers we got from Claude when we were stuck. Check them before you use them, two out of two were partly wrong.
+
+sig.py prints the SIG( line for an address, paste it into game_signatures.inc.

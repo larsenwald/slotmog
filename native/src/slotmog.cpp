@@ -63,7 +63,7 @@ constexpr uintptr_t RVA_CharReloadC = 0x1c66240;       // void(ecl::Character*)
 // ECS. same as what GetComponent<GameObjectVisual> does (0x140b26ef0)
 constexpr uintptr_t RVA_StorageIndexForHandle = 0x4009d30; // u16*(storageContainer+0x50, handle)
 constexpr uintptr_t RVA_ComponentFromStorage  = 0x4006ad0; // void**(world, void** out, handle, StorageRef*, u16 type, size_t size)
-// component type indexes
+// component type indexes. TODO scan for these too
 constexpr uintptr_t TID_GameObjectVisual = 0x607e094;   // { FixedString RootTemplateId; ... }    size 0x14
 constexpr uintptr_t TID_Wielding         = 0x607e39c;   // { EntityHandle Owner }               size 8
 constexpr uintptr_t TID_InventoryMember  = 0x607e3bc;   // { EntityHandle Inventory; i16 Slot }  size 0x10
