@@ -27,7 +27,11 @@
 142f9de72 LoadReturn
 144006ad0 ComponentFromStorage
 144009d30 StorageIndexForHandle
+14402f9f0 PeerPreUpdate
+1440ea530 AllocGet
 14416ae10 MoveFile
+1441704e0 Alloc
+1441705c0 Free
 144170d20 FS_IncRef
 144195070 FS_Create
 1445aa4d0 GetDataContext
@@ -41,6 +45,9 @@
 1445c3cc0 ParseXaml
 1445d8230 GetTypeName
 144624a10 GetItemsSource
+145551d28 VT_ClientConnect
+1455f6f78 VT_GameClient
+1457ebfd8 VT_GameServer
 1460514ec Uuid
 1460548cc Paperdoll
 14607e040 ArmorSetState
