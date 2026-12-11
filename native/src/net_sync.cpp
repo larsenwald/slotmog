@@ -306,13 +306,31 @@ bool registerMessage(Registry *r)
 	return ours;
 }
 
-bool hasOurProtocol(uint8_t *peer)
+int ourProtocolIndex(uint8_t *peer)
 {
 	auto buf = *reinterpret_cast<Handler ***>(peer + OFF_Protocols);
 	uint32_t size = *reinterpret_cast<uint32_t *>(peer + OFF_Protocols + 12);
 	for (uint32_t i = 0; i < size; i++)
-		if (buf[i] && buf[i]->table == kHandlerTable) return true;
-	return false;
+		if (buf[i] && buf[i]->table == kHandlerTable) return (int)i;
+	return -1;
+}
+bool hasOurProtocol(uint8_t *peer)
+{
+	return ourProtocolIndex(peer) >= 0;
+}
+
+// We need to be first or SE eats the join message. Last one to insert wins and the release dll loads before SE,
+// so keep taking the front back.
+void keepProtocolFirst(uint8_t *peer)
+{
+	int at = ourProtocolIndex(peer);
+	if (at <= 0) return;
+	auto buf = *reinterpret_cast<Handler ***>(peer + OFF_Protocols);
+	Handler *ours = buf[at];
+	memmove(buf + 1, buf, at * sizeof(void *));
+	buf[0] = ours;
+	static int logged = 0; // don't spam the log if another mod is fighting us for it
+	if (logged < 8 && ++logged) g_cb.log("net: moved ahead of %d other protocol%s", at, at == 1 ? "" : "s");
 }
 
 void addProtocol(uint8_t *peer, bool server)
@@ -426,6 +444,7 @@ void peerWork(uint8_t *peer)
 		}
 		g_cb.log("net: ready on the %s connection", server ? "host" : "player");
 	}
+	keepProtocolFirst(peer);
 	std::vector<Packet> out;
 	{
 		std::lock_guard<std::mutex> lk(g_mx);
