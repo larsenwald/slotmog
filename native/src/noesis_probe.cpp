@@ -16,6 +16,7 @@ constexpr auto kParseXaml = AddressId::ParseXaml;
 constexpr auto kSetDataContext = AddressId::SetDataContext;
 constexpr auto kGetDataContext = AddressId::GetDataContext;
 constexpr auto kFindName = AddressId::FindName;
+constexpr auto kFindTemplateName = AddressId::FindTemplateName;
 constexpr auto kGetItemsSource = AddressId::GetItemsSource;
 constexpr auto kGetTypeName = AddressId::GetTypeName;
 constexpr auto kUpdateWidgets = AddressId::UpdateWidgets;
@@ -155,34 +156,53 @@ int ChildCount(void* collection)
 void* InventoryGrid(void* contentRoot)
 {
     void* children = At<Getter>(kGetChildren)(contentRoot);
+    if (!children)
+        return nullptr;
     void* inventory = nullptr;
     const int count = ChildCount(children);
+    const auto findTemplateName = At<FindName>(kFindTemplateName);
+    int widgets = 0;
     for (int i = 0; i < count; ++i)
     {
         void* child = ChildAt(children, i);
-        log("noesisvisible: root child %d/%d type %s panel %p column %p", i, count, TypeName(child),
-            child ? At<FindName>(kFindName)(child, "CharacterPanelContents") : nullptr,
-            child ? At<FindName>(kFindName)(child, "InventoryColumn") : nullptr);
-        if (std::strcmp(TypeName(child), "ls.UIWidget") == 0 &&
-            At<FindName>(kFindName)(child, "CharacterPanelContents"))
+        if (std::strcmp(TypeName(child), "ls.UIWidget") == 0)
         {
-            void* grid = At<FindName>(kFindName)(child, "InventoryColumn");
-            if (std::strcmp(TypeName(grid), "Grid") == 0 && !inventory)
-                inventory = grid;
-            else if (grid && inventory)
+            ++widgets;
+            void* panel = findTemplateName(child, "CharacterPanelContents");
+            void* column = findTemplateName(child, "InventoryColumn");
+            if (panel || column)
             {
-                Release(child);
-                return nullptr;
+                void* context = At<Getter>(kGetDataContext)(child);
+                log("noesisvisible: template host %p context=%s panel=%p (%s) column=%p (%s)",
+                    child, TypeName(context), panel, TypeName(panel), column, TypeName(column));
+            }
+            if (std::strcmp(TypeName(panel), "Grid") == 0 &&
+                std::strcmp(TypeName(column), "Grid") == 0 && panel != column)
+            {
+                if (inventory)
+                {
+                    log("noesisvisible: more than one CharacterPanel");
+                    Release(child);
+                    return nullptr;
+                }
+                inventory = column;
             }
         }
         Release(child);
     }
+    if (!inventory)
+        log("noesisvisible: searched templates of %d mounted widgets (%d children)", widgets, count);
     return inventory; // CharacterPanel owns it
 }
 
 void ApplyVisibleRequest(void* grid, Request request)
 {
     void* children = At<Getter>(kGetChildren)(grid);
+    if (!children)
+    {
+        log("noesisvisible: no children");
+        return;
+    }
     const int count = ChildCount(children);
     for (int i = 0; i < count; ++i)
     {
@@ -196,7 +216,11 @@ void ApplyVisibleRequest(void* grid, Request request)
         }
         Release(child);
         if (isProbe)
+        {
+            if (request == Request::Show)
+                log("noesisvisible: probe already in InventoryColumn %p", grid);
             return;
+        }
     }
     if (request == Request::Hide)
         return;

@@ -54,6 +54,7 @@ SIG(FS_Create, Direct, 0, 0x04195070, 0, "48 89 5C 24 20 55 56 57 41 54 41 55 41
 SIG(IsEquipmentVisible, Direct, 0, 0x04202a40, 0, "0F B6 C2 83 F8 12 77 ??")
 SIG(GetDataContext, Rip, 1, 0x045aa4d0, 0, "E8 ?? ?? ?? ?? 48 8B F0 48 BD 00 00 00 00 00 00 C0 FF 48 8B 05 ?? ?? ?? ??")
 SIG(SetDataContext, Rip, 1, 0x045aa500, 1, "E8 ?? ?? ?? ?? 48 8B 84 24 18 01 00 00 C6 00 01 49 8D 5E 50")
+SIG(FindTemplateName, Direct, 0, 0x045abca0, 1, "48 89 5C 24 08 57 B8 30 00 00 00 E8 ?? ?? ?? ?? 48 2B E0 48 8B FA 44 8D 40 D8 48 8B 15 ?? ?? ?? ?? 48 8B D9 E8 ?? ?? ?? ?? 48 83 38 00")
 SIG(FindName, Direct, 0, 0x045ac330, 1, "B8 38 00 00 00 E8 ?? ?? ?? ?? 48 2B E0 4C 8B C2 48 8D 54 24 20")
 SIG(GetChildren, Rip, 1, 0x045bfea0, 1, "E8 ?? ?? ?? ?? 48 8D 48 10 48 8B D6 E8 ?? ?? ?? ??")
 SIG(CollectionGet, Direct, 0, 0x045c2a60, 1, "40 53 B8 30 00 00 00 E8 ?? ?? ?? ?? 48 2B E0 48 8B DA 48 8B C1 44 3B 41 10")
