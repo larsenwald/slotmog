@@ -12,9 +12,16 @@ struct Looks
     void* templates[SlotCount]{};
 };
 using FindLooks = bool (*)(void* world, uint64_t character, Looks& looks);
-using GetCampMode = uint8_t (*)(void* world, uint64_t character);
+struct Callbacks
+{
+    FindLooks findLooks;
+    uint8_t (*campMode)(void* world, uint64_t character);
+    bool (*heldTwoHanded)(void* world, uint64_t item);         // the item is a weapon that takes both hands
+    int (*selectedWeaponSet)(void* world, uint64_t character); // 0 melee, 1 ranged, -1 dunno
+};
 
-bool Install(FindLooks findLooks, GetCampMode getCampMode);
+bool Install(const Callbacks& callbacks);
+void SetLog(void (*log)(const char*, ...));
 void* BuildWorld(void* out, void** world, void* input, void* resources, void* fallback, void* callbacks,
                  void* (*original)(void*, void*, void*, void*, void*, void*));
 void AddPaperdollLook(void* request, uint8_t slot, void* params);

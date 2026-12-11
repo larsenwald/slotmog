@@ -363,6 +363,34 @@ bool FindEmptySlotLooks(void* world, uint64_t chr, empty_slots::Looks& looks) {
     return found;
 }
 
+// types that are always 2H (EquipmentTypes.lsx)
+Guid TypeGuid(const char* text) {   // string -> raw uuid
+    auto hex = [&](int at, int n) { uint64_t v = 0; for (int i = 0; i < n; ++i) { char c = text[at + i];
+        v = v * 16 + (c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10); } return v; };
+    const uint64_t lo = hex(0, 8) | hex(9, 4) << 32 | hex(14, 4) << 48;
+    const uint64_t hi = hex(19, 4) | hex(24, 4) << 16 | hex(28, 4) << 32 | hex(32, 4) << 48;
+    return { lo, hi };
+}
+
+bool HeldTwoHanded(void* world, uint64_t item) {
+    static const Guid kTwoHanded[] = {
+        TypeGuid("5e004b79-461d-4617-bb0f-eef0e0ae1232"), TypeGuid("62ff4f7c-0724-43fa-997b-ef0c486a5573"),   // Glaive, Greataxe
+        TypeGuid("4df07ab5-44a3-421e-b4bc-598c49d6cfc8"), TypeGuid("8ac2eb82-8563-4657-8c4c-1507573978d7"),   // Greatclub, Greatsword
+        TypeGuid("98a38628-79fa-4f24-904e-de54f4ef03ae"), TypeGuid("edda8fbb-6456-4514-b3cc-36a2bc674c31"),   // Halberd, HeavyCrossbow
+        TypeGuid("f0953501-75b1-43a3-8699-e2d58fd101e8"), TypeGuid("bf90a760-4f63-416d-969d-0ec12872e8d5"),   // LightCrossbow, Longbow
+        TypeGuid("7c6a4c59-273f-4b9a-b159-bf29f182f46a"), TypeGuid("520bf44f-b723-4e61-8d59-19ba47a7c1ca"),   // Maul, Shortbow
+    };
+    auto type = static_cast<Guid*>(GetComponentRaw(world, item, TID_Equipable, 0x18));
+    if (!type) return false;
+    for (Guid const& g : kTwoHanded) if (*type == g) return true;
+    return false;
+}
+
+int SelectedWeaponSet(void* world, uint64_t chr) {   // 0 melee, 1 ranged
+    auto set = static_cast<uint8_t*>(GetComponentRaw(world, chr, AddressId::TID_WeaponSet, 1));
+    return set && *set <= 1 ? *set : -1;
+}
+
 uint8_t GetCampMode(void* world, uint64_t chr) {
     constexpr auto TID_ArmorSetState = AddressId::TID_ArmorSetState;
     auto mode = static_cast<uint8_t*>(GetComponentRaw(world, chr, TID_ArmorSetState, 1));
@@ -1232,7 +1260,10 @@ DWORD WINAPI Init(LPVOID) {
         void* tgt = At<void*>(m.address);
         if (MH_CreateHook(tgt, m.hk, m.orig) != MH_OK) { Log("%s: hook failed", m.name); MH_RemoveHook(MH_ALL_HOOKS); return 0; }
     }
-    if (!empty_slots::Install(&FindEmptySlotLooks, &GetCampMode)) {
+#ifndef SLOTMOG_RELEASE
+    empty_slots::SetLog(&Log);
+#endif
+    if (!empty_slots::Install({ &FindEmptySlotLooks, &GetCampMode, &HeldTwoHanded, &SelectedWeaponSet })) {
         Log("empty slots: hook setup failed");
         MH_RemoveHook(MH_ALL_HOOKS);
         return 0;

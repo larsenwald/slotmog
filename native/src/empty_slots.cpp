@@ -1,6 +1,7 @@
 #include "empty_slots.h"
 
 #include <cstddef>
+#include <cstdio>
 #include <intrin.h>
 #include "MinHook.h"
 #include "game_addresses.h"
@@ -11,8 +12,8 @@ namespace
 {
 using AddressId = game_addresses::Id;
 
-FindLooks findLooks;
-GetCampMode getCampMode;
+Callbacks cb{};
+void (*logFn)(const char*, ...) = nullptr;
 
 template <class T>
 T Game(AddressId id)
@@ -81,6 +82,34 @@ void* RootTemplate(void* itemTemplate)
     return Game<ResolveRoot>(AddressId::ResolveRootTemplate)(*Game<void**>(AddressId::gGlobalTemplateManager), &Field<uint32_t>(itemTemplate, 0x14));
 }
 
+constexpr size_t TemplateEquipmentType = 0x578; // ItemTemplate: OverrideableProperty<Guid> EquipmentTypeID
+struct TypeGuid
+{
+    uint64_t lo, hi;
+};
+
+// Weapons hang off bones named by the equipment type (Dummy_Sheath_Ranged etc). Empty slot = no item to
+// read it from, so call the game's socket selector ourselves with the look's type. Always sheathed.
+using SelectSockets = void (*)(const TypeGuid*, uint8_t drawn, uint8_t offHand, uint8_t versatile, uint8_t twoHanded,
+                               uint8_t slot, uint32_t* bone, uint32_t* sourceBone);
+bool SetWeaponSockets(void* request, void* itemTemplate, uint8_t slot, uint8_t drawn)
+{
+    TypeGuid type = Field<TypeGuid>(itemTemplate, TemplateEquipmentType);
+    if (!type.lo && !type.hi)
+    {
+        if (void* root = RootTemplate(itemTemplate))
+            type = Field<TypeGuid>(root, TemplateEquipmentType);
+    }
+    if (!type.lo && !type.hi)
+        return false;
+    Game<SelectSockets>(AddressId::SelectWeaponSockets)(&type, drawn, slot == 4 || slot == 6, 0, 0, slot,
+                                                        &Field<uint32_t>(request, 0x10), &Field<uint32_t>(request, 0x14));
+    if (logFn)
+        logFn("empty slot %u: type %016llx%016llx sockets %08x %08x", slot, type.hi, type.lo,
+              Field<uint32_t>(request, 0x10), Field<uint32_t>(request, 0x14));
+    return Field<uint32_t>(request, 0x10) != 0xFFFFFFFF;
+}
+
 bool FillVisuals(void* request, void* itemTemplate, const void* body, uint8_t slot)
 {
     void* root = RootTemplate(itemTemplate);
@@ -103,6 +132,44 @@ bool FillVisuals(void* request, void* itemTemplate, const void* body, uint8_t sl
             Field<uint8_t>(request, 0x53) |= 1;
     }
     return true;
+}
+
+// Weapons use the template's own visual (+0x74), not an armour visual set. Stock builder pushes that id for
+// kind 0 items.
+bool FillWeaponVisual(void* request, void* itemTemplate, uint8_t slot)
+{
+    uint32_t visual = Field<uint32_t>(itemTemplate, 0x74);
+    if (visual == 0xFFFFFFFF)
+        if (void* root = RootTemplate(itemTemplate))
+            visual = Field<uint32_t>(root, 0x74);
+    if (visual == 0xFFFFFFFF)
+        return false;
+    struct
+    {
+        uint32_t* data;
+        int capacity;
+        int size;
+    } one{&visual, 1, 1};
+    Game<CopyVisuals>(AddressId::CopyVisualArray)(request, &one);
+    Field<uint32_t>(request, 0x1c) |= Game<SlotFlags>(AddressId::EquipmentSlotFlags)(0, slot);
+    return true;
+}
+
+template <class Key>
+void* MapValue(void* map, uint8_t slot);
+
+// Slot map only has the active set's weapons (3/4 melee or 5/6 ranged). Follow that for empty slots too.
+// If neither set is in there, an equipped weapon that's missing means its set is the inactive one.
+// Nothing equipped at all -> melee
+bool RangedSetActive(void* world, uint64_t character, void* slots)
+{
+    auto in = [&](uint8_t s)
+    { auto v = static_cast<uint64_t*>(MapValue<uint8_t>(slots, s)); return v && IsValid(*v); };
+    if (in(5) || in(6))
+        return true;
+    if (in(3) || in(4))
+        return false;
+    return HasItem(world, character, 3) || HasItem(world, character, 4);
 }
 
 template <class Key>
@@ -160,38 +227,85 @@ void AddWorldLooks(void* out, void* world, void* input, void* resources, const W
     if (!IsValid(character))
         return;
     Looks looks;
-    if (!findLooks(world, character, looks))
+    if (!cb.findLooks(world, character, looks))
         return;
-    uint8_t camp = getCampMode(world, character);
+    uint8_t camp = cb.campMode(world, character);
     auto slots = Field<void*>(input, 0);
+    bool ranged = RangedSetActive(world, character, slots);
+    // No real weapon in the selected set -> game shows the other set (unarmed with a bow on your back).
+    // If we have looks in the selected set show those instead and drop the other set.
+    bool hideOtherSet = false;
+    const int selected = cb.selectedWeaponSet ? cb.selectedWeaponSet(world, character) : -1;
+    if (selected >= 0 && (selected == 1) != ranged)
+    {
+        const uint8_t first = selected == 1 ? 5 : 3;
+        const bool empty = !HasItem(world, character, first) && !HasItem(world, character, first + 1);
+        if (empty && (looks.templates[first] || looks.templates[first + 1]))
+        {
+            ranged = selected == 1;
+            hideOtherSet = true;
+        }
+    }
+    auto submit = [&](VisualRequest& request, uint8_t slot)
+    {
+        auto resource = Field<uint32_t>(resources, 0);
+        Game<SetFixedString>(AddressId::AssignFixedString)(&Field<uint32_t>(&request, 0x18), &resource);
+        Field<uint64_t>(&request, 0x20) = character;
+        Field<uint16_t>(&request, 0x50) = 0x1d;
+        uint8_t& visualFlags = Field<uint8_t>(&request, 0x53);
+        visualFlags = (visualFlags & 0xe5) | 2;
+        if (!Field<void*>(input, 0x60))
+            visualFlags |= 0x10;
+        if (slots && (Field<uint8_t>(slots, 0x40) & 1))
+            visualFlags |= 8;
+        // Switching weapon sets is an update, not a full rebuild, and updates skip a request with no item if the old entry
+        // was empty. Mark it like a full rebuild does.
+        if (IsWeaponSlot(slot))
+            visualFlags |= 8;
+        Field<uint8_t>(&request, 0x54) = slot;
+        PutWorldRequest(out, slot, request);
+    };
+    if (hideOtherSet)
+    {
+        for (uint8_t slot = ranged ? 3 : 5, last = slot + 1; slot <= last; ++slot)
+        {
+            auto item = static_cast<uint64_t*>(MapValue<uint8_t>(slots, slot));
+            if (!item || !IsValid(*item))
+                continue;
+            VisualRequest request; // no visuals, clears the slot
+            Game<InitRequest>(AddressId::InitVisualRequest)(&request);
+            submit(request, slot);
+            Game<void (*)(void*)>(AddressId::DestroyVisualRequest)(&request);
+        }
+    }
     for (uint8_t slot = 0; slot < SlotCount; ++slot)
     {
         void* itemTemplate = looks.templates[slot];
-        if (!itemTemplate || IsWeaponSlot(slot) || HasItem(world, character, slot))
+        if (!itemTemplate || HasItem(world, character, slot))
             continue;
         auto item = static_cast<uint64_t*>(MapValue<uint8_t>(slots, slot));
         if (item && IsValid(*item))
             continue;
         if (!Game<SlotVisible>(AddressId::IsEquipmentVisible)(camp, slot, context.bodyFlags))
             continue;
+        if (IsWeaponSlot(slot) && (slot >= 5) != ranged)
+            continue;
+        if (slot == 4 || slot == 6)
+        { // 2H, no off hand
+            auto main = static_cast<uint64_t*>(MapValue<uint8_t>(slots, slot - 1));
+            if (main && IsValid(*main) && cb.heldTwoHanded(world, *main))
+                continue;
+        }
 
         VisualRequest request;
         Game<InitRequest>(AddressId::InitVisualRequest)(&request);
-        if (FillVisuals(&request, itemTemplate, &Field<uint64_t>(context.characterTemplate, 0x2d0), slot))
-        {
-            auto resource = Field<uint32_t>(resources, 0);
-            Game<SetFixedString>(AddressId::AssignFixedString)(&Field<uint32_t>(&request, 0x18), &resource);
-            Field<uint64_t>(&request, 0x20) = character;
-            Field<uint16_t>(&request, 0x50) = 0x1d;
-            uint8_t& visualFlags = Field<uint8_t>(&request, 0x53);
-            visualFlags = (visualFlags & 0xe5) | 2;
-            if (!Field<void*>(input, 0x60))
-                visualFlags |= 0x10;
-            if (slots && (Field<uint8_t>(slots, 0x40) & 1))
-                visualFlags |= 8;
-            Field<uint8_t>(&request, 0x54) = slot;
-            PutWorldRequest(out, slot, request);
-        }
+        const bool built = IsWeaponSlot(slot)
+                               ? FillWeaponVisual(&request, itemTemplate, slot) && SetWeaponSockets(&request, itemTemplate, slot, 0)
+                               : FillVisuals(&request, itemTemplate, &Field<uint64_t>(context.characterTemplate, 0x2d0), slot);
+        if (built)
+            submit(request, slot);
+        else if (logFn && IsWeaponSlot(slot))
+            logFn("empty slot %u: no request built", slot);
         Game<void (*)(void*)>(AddressId::DestroyVisualRequest)(&request);
     }
 }
@@ -205,7 +319,7 @@ void AddEmptyMasks(void** world, uint64_t* character, void** functor)
     if (!context)
         return;
     Looks looks;
-    if (!findLooks(*world, *character, looks))
+    if (!cb.findLooks(*world, *character, looks))
         return;
     uint64_t inventory = NullItem;
     Game<void (*)(uint64_t*, void**, uint64_t*)>(AddressId::FindEquipmentInventory)(&inventory, world, character);
@@ -261,10 +375,14 @@ void MaskIterator(void** world, uint64_t* character, void** functor)
 
 }
 
-bool Install(FindLooks lookup, GetCampMode camp)
+void SetLog(void (*log)(const char*, ...))
 {
-    findLooks = lookup;
-    getCampMode = camp;
+    logFn = log;
+}
+
+bool Install(const Callbacks& callbacks)
+{
+    cb = callbacks;
     return MH_CreateHook(Game<void*>(AddressId::ResolveWorldCharacter), &CaptureWorldCharacter,
                          reinterpret_cast<void**>(&originalWorldCharacter)) == MH_OK &&
            MH_CreateHook(Game<void*>(AddressId::IterateEquipment), &MaskIterator,
@@ -285,7 +403,7 @@ void* BuildWorld(void* out, void** world, void* input, void* resources, void* fa
 
 void AddPaperdollLook(void* request, uint8_t slot, void* params)
 {
-    if (slot >= SlotCount || IsWeaponSlot(slot) || Field<uint8_t>(request, 0x58) != 0)
+    if (slot >= SlotCount || Field<uint8_t>(request, 0x58) != 0)
         return;
     uint8_t flags = Field<uint8_t>(params, 0x20);
     if ((flags & 1) || (slot == 0 && !(flags & 2)))
@@ -296,14 +414,31 @@ void AddPaperdollLook(void* request, uint8_t slot, void* params)
     if (!world || !IsValid(character))
         return;
     Looks looks;
-    if (!findLooks(world, character, looks))
+    if (!cb.findLooks(world, character, looks))
         return;
     void* itemTemplate = looks.templates[slot];
     if (!itemTemplate || HasItem(world, character, slot))
         return;
-    if (!Game<SlotVisible>(AddressId::IsEquipmentVisible)(getCampMode(world, character), slot, (flags >> 3) & 1))
+    if (!Game<SlotVisible>(AddressId::IsEquipmentVisible)(cb.campMode(world, character), slot, (flags >> 3) & 1))
         return;
-    FillVisuals(request, itemTemplate, &Field<uint64_t>(params, 0x10), slot);
+    if (!IsWeaponSlot(slot))
+    {
+        FillVisuals(request, itemTemplate, &Field<uint64_t>(params, 0x10), slot);
+        return;
+    }
+    // paperdoll only shows the selected set
+    const int selected = cb.selectedWeaponSet ? cb.selectedWeaponSet(world, character) : -1;
+    if (selected < 0 || (slot >= 5) != (selected == 1))
+        return;
+    if (slot == 4 || slot == 6)
+    {
+        uint64_t main = NullItem;
+        Game<FindEquipment>(AddressId::FindEquippedItem)(&main, world, &character, slot - 1, false);
+        if (IsValid(main) && cb.heldTwoHanded(world, main))
+            return;
+    }
+    if (FillWeaponVisual(request, itemTemplate, slot))
+        SetWeaponSockets(request, itemTemplate, slot, (flags >> 3) & 1);
 }
 
 }

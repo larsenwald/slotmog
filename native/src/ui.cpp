@@ -173,7 +173,6 @@ void Draw(Model const& m) {
         if (s.hasLook) {
             ImGui::TextColored(gold, "%s", s.look.c_str());
             if (s.hasItem) { ImGui::SameLine(); ImGui::TextColored(muted, "(wearing %s)", s.item.c_str()); }
-            else if (s.slot >= 3 && s.slot <= 6) ImGui::TextColored(muted, "Appears when equipped.");
         } else {
             ImGui::TextUnformatted(s.hasItem ? s.item.c_str() : "Empty");
         }
