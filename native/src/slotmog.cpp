@@ -20,6 +20,7 @@
 #include <utility>
 #include <intrin.h>
 #include "MinHook.h"
+#include "game_addresses.h"
 #include "empty_slots.h"
 #include "save_looks.h"
 #include "net_sync.h"
@@ -29,52 +30,49 @@
 #endif
 
 namespace {
+using AddressId = game_addresses::Id;
 
-// addresses for 4.1.1.7854485. TODO pattern scan
 #ifdef SLOTMOG_RELEASE
 #define SLOTMOG_FLAVOR "release"
 #else
 #define SLOTMOG_FLAVOR "dev"
 #endif
-// bg3_dx11.exe 4.1.1.7854485
-constexpr DWORD kGameStamp = 0x6afdb17e;
-constexpr DWORD kGameImageSize = 0x65b6000;
-constexpr uintptr_t RVA_SlotMaskCallback = 0x1fb0cf0;  // void(ctx*, uint8 slot, uint64* itemHandle)
-constexpr uintptr_t RVA_GetItemComponent = 0x0793890;  // ecl::Item*(world, handle)
-constexpr uintptr_t RVA_FS_Create        = 0x4195070;  // MainTable::CreateFromString(main, uint32* out, LSStringView*)
-constexpr uintptr_t RVA_gGlobalStringTable = 0x604c320; // GlobalStringTable*
-constexpr uintptr_t RVA_gGlobalTemplateManager = 0x6048940; // GlobalTemplateManager*
-constexpr uintptr_t RVA_EquipVisualBuild = 0x1fa9490;  // EquipmentVisualRequest*(out, uint8 slot, {handle, world}*, params*, char)  (paperdoll)
-constexpr uintptr_t RVA_CharVisualBuild  = 0x199b710;  // (out, World**, {HashMap<u8 slot,{item,flags}>}*, ...) world character visuals
-constexpr uintptr_t RVA_ItemVisualKind = 0x1104750;     // u8(World** , EntityHandle* item): 3 = no drawable item
-constexpr uintptr_t RVA_MenuRowCreate = 0x12e41a0;     // VMTargetAction**(out, int actionId, action record* (0x80), bool enabled)
-constexpr uintptr_t RVA_MenuRowAdd = 0x12e6420;        // void(TargetActions collection*, VMTargetAction*)
-constexpr uintptr_t RVA_MenuPopulate = 0x12e5240;      // gui::CreateVMTargetActionsSystem: fills menus for queued requests
-constexpr uintptr_t RVA_ContextMenuOpening = 0x15be090; // ls::ContextMenuFillBehavior's opening delegate
-constexpr uintptr_t RVA_ActionSelected = 0x15acf60;    // handles the "target action selected" event (event+0x10 = ActionId)
-constexpr uintptr_t RVA_ActionSelectedEventType = 0x1399140; // type token of that event: f(0)
-constexpr uintptr_t RVA_PaperdollSlotUpdate = 0x1889200; // void(paperdoll*, x*, u8 slot)
-constexpr uintptr_t RVA_PaperdollSlotChanged = 0x1888e70; // void(paperdoll**, {character, u8 slot}*): slot rebuild + body mask
-constexpr uintptr_t RVA_ReloadVisualsProc = 0x196d980; // void(ecl::VisualSystem*, World** worldRef) per frame, game thread
-constexpr uintptr_t RVA_GetCharComponent = 0x0702c40;  // ecl::Character*(world, handle)
-constexpr uintptr_t RVA_CharReloadA = 0x1c65da0;       // void(ecl::Character*, bool)
-constexpr uintptr_t RVA_CharReloadB = 0x1c66b00;       // void(ecl::Character*)
-constexpr uintptr_t RVA_CharReloadC = 0x1c66240;       // void(ecl::Character*)
+constexpr auto RVA_SlotMaskCallback = AddressId::SlotMaskCallback;  // void(ctx*, uint8 slot, uint64* itemHandle)
+constexpr auto RVA_GetItemComponent = AddressId::GetItemComponent;  // ecl::Item*(world, handle)
+constexpr auto RVA_FS_Create = AddressId::FS_Create;  // MainTable::CreateFromString(main, uint32* out, LSStringView*)
+constexpr auto RVA_gGlobalStringTable = AddressId::gGlobalStringTable; // GlobalStringTable*
+constexpr auto RVA_gGlobalTemplateManager = AddressId::gGlobalTemplateManager; // GlobalTemplateManager*
+constexpr auto RVA_EquipVisualBuild = AddressId::EquipVisualBuild;  // EquipmentVisualRequest*(out, uint8 slot, {handle, world}*, params*, char)  (paperdoll)
+constexpr auto RVA_CharVisualBuild = AddressId::CharVisualBuild;  // (out, World**, {HashMap<u8 slot,{item,flags}>}*, ...) world character visuals
+constexpr auto RVA_ItemVisualKind = AddressId::ItemVisualKind;     // u8(World** , EntityHandle* item): 3 = no drawable item
+constexpr auto RVA_MenuRowCreate = AddressId::MenuRowCreate;     // VMTargetAction**(out, int actionId, action record* (0x80), bool enabled)
+constexpr auto RVA_MenuRowAdd = AddressId::MenuRowAdd;        // void(TargetActions collection*, VMTargetAction*)
+constexpr auto RVA_MenuPopulate = AddressId::MenuPopulate;      // gui::CreateVMTargetActionsSystem: fills menus for queued requests
+constexpr auto RVA_ContextMenuOpening = AddressId::ContextMenuOpening; // ls::ContextMenuFillBehavior's opening delegate
+constexpr auto RVA_ActionSelected = AddressId::ActionSelected;    // handles the "target action selected" event (event+0x10 = ActionId)
+constexpr auto RVA_ActionSelectedEventType = AddressId::ActionSelectedEventType; // type token of that event: f(0)
+constexpr auto RVA_PaperdollSlotUpdate = AddressId::PaperdollSlotUpdate; // void(paperdoll*, x*, u8 slot)
+constexpr auto RVA_PaperdollSlotChanged = AddressId::PaperdollSlotChanged; // void(paperdoll**, {character, u8 slot}*): slot rebuild + body mask
+constexpr auto RVA_ReloadVisualsProc = AddressId::ReloadVisualsProc; // void(ecl::VisualSystem*, World** worldRef) per frame, game thread
+constexpr auto RVA_GetCharComponent = AddressId::GetCharComponent;  // ecl::Character*(world, handle)
+constexpr auto RVA_CharReloadA = AddressId::CharReloadA;       // void(ecl::Character*, bool)
+constexpr auto RVA_CharReloadB = AddressId::CharReloadB;       // void(ecl::Character*)
+constexpr auto RVA_CharReloadC = AddressId::CharReloadC;       // void(ecl::Character*)
 // ECS. same as what GetComponent<GameObjectVisual> does (0x140b26ef0)
-constexpr uintptr_t RVA_StorageIndexForHandle = 0x4009d30; // u16*(storageContainer+0x50, handle)
-constexpr uintptr_t RVA_ComponentFromStorage  = 0x4006ad0; // void**(world, void** out, handle, StorageRef*, u16 type, size_t size)
-// component type indexes. TODO scan for these too
-constexpr uintptr_t TID_GameObjectVisual = 0x607e094;   // { FixedString RootTemplateId; ... }    size 0x14
-constexpr uintptr_t TID_Wielding         = 0x607e39c;   // { EntityHandle Owner }               size 8
-constexpr uintptr_t TID_InventoryMember  = 0x607e3bc;   // { EntityHandle Inventory; i16 Slot }  size 0x10
-constexpr uintptr_t TID_Uuid             = 0x60514ec;   // { Guid }                             size 0x10
-constexpr uintptr_t TID_Weapon           = 0x607e45c;   // eoc::WeaponComponent; u32 WeaponProperties @0x30
-constexpr uintptr_t TID_Equipable        = 0x607e468;   // { Guid EquipmentType; u8 Slot @0x10 }  size 0x18
-constexpr uintptr_t TID_DisplayName      = 0x607e140;   // { TranslatedString Name; Title }    size 0x20
-constexpr uintptr_t TID_InventoryOwner   = 0x607e3d0;   // { Array<Entity> Inventories; Entity Primary } size 0x18
-constexpr uintptr_t TID_InventoryContainer = 0x607e3c0; // { HashMap<u16, {Entity item; u32}> Items } size 0x40
-constexpr uintptr_t RVA_gTranslatedStringRepository = 0x604c2c0;
-constexpr uintptr_t TID_Paperdoll        = 0x60548cc;   // ecl::PaperdollComponent { Entity; bool Combat } size 0x10
+constexpr auto RVA_StorageIndexForHandle = AddressId::StorageIndexForHandle; // u16*(storageContainer+0x50, handle)
+constexpr auto RVA_ComponentFromStorage = AddressId::ComponentFromStorage; // void**(world, void** out, handle, StorageRef*, u16 type, size_t size)
+// type index globals (ecs::ComponentTypeIdContext)
+constexpr auto TID_GameObjectVisual = AddressId::TID_GameObjectVisual;   // { FixedString RootTemplateId; ... }    size 0x14
+constexpr auto TID_Wielding = AddressId::TID_Wielding;   // { EntityHandle Owner }               size 8
+constexpr auto TID_InventoryMember = AddressId::TID_InventoryMember;   // { EntityHandle Inventory; i16 Slot }  size 0x10
+constexpr auto TID_Uuid = AddressId::TID_Uuid;   // { Guid }                             size 0x10
+constexpr auto TID_Weapon = AddressId::TID_Weapon;   // eoc::WeaponComponent; u32 WeaponProperties @0x30
+constexpr auto TID_Equipable = AddressId::TID_Equipable;   // { Guid EquipmentType; u8 Slot @0x10 }  size 0x18
+constexpr auto TID_DisplayName = AddressId::TID_DisplayName;   // { TranslatedString Name; Title }    size 0x20
+constexpr auto TID_InventoryOwner = AddressId::TID_InventoryOwner;   // { Array<Entity> Inventories; Entity Primary } size 0x18
+constexpr auto TID_InventoryContainer = AddressId::TID_InventoryContainer; // { HashMap<u16, {Entity item; u32}> Items } size 0x40
+constexpr auto RVA_gTranslatedStringRepository = AddressId::gTranslatedStringRepository;
+constexpr auto TID_Paperdoll = AddressId::TID_Paperdoll;   // ecl::PaperdollComponent { Entity; bool Combat } size 0x10
 constexpr size_t OFF_ItemTemplate = 0x40;               // ecl::Item -> ItemTemplate*
 constexpr size_t OFF_StringTableMain = 0xC600;          // GlobalStringTable -> Main
 constexpr uint64_t NullHandle = 0xffc0000000000000ull;
@@ -117,7 +115,7 @@ void Log(const char* fmt, ...) {
     fputc('\n', g_log); fflush(g_log);
 }
 
-template <class T> T At(uintptr_t rva) { return reinterpret_cast<T>(g_base + rva); }
+template <class T> T At(AddressId id) { return game_addresses::Get<T>(id); }
 
 struct LSStringView { const char* data; uint32_t size; };
 using SlotMaskCallback_t = void(__fastcall*)(void* ctx, uint8_t slot, uint64_t* item);
@@ -234,7 +232,7 @@ using StorageIndex_t = uint16_t*(__fastcall*)(void* map, uint64_t handle);
 using ComponentFromStorage_t = void**(__fastcall*)(void* world, void** out, uint64_t handle, StorageRef* ref, uint16_t type, uint64_t size);
 
 // returns nullptr if it doesn't have the component. the game's one asserts
-void* GetComponentRaw(void* world, uint64_t h, uintptr_t tidRva, size_t size) {
+void* GetComponentRaw(void* world, uint64_t h, AddressId typeId, size_t size) {
     if (!world || (h >> 54) > 0x40 || h == NullHandle) return nullptr;
     auto sc = *reinterpret_cast<uint8_t**>(reinterpret_cast<uint8_t*>(world) + 0x210);
     if (!sc) return nullptr;
@@ -249,7 +247,7 @@ void* GetComponentRaw(void* world, uint64_t h, uintptr_t tidRva, size_t size) {
     while (i >= 0 && keys[i] != h) i = next[i];
     if (i < 0) return nullptr;
     StorageRef ref{ storage, reinterpret_cast<uint32_t*>(*reinterpret_cast<uint8_t**>(storage + 0x1f0))[i] };
-    uint16_t type = *At<uint16_t*>(tidRva) & 0x7fff;
+    uint16_t type = *At<uint16_t*>(typeId) & 0x7fff;
     alignas(16) void* out[4] = {};   // writes 16 bytes!
     void** r = At<ComponentFromStorage_t>(RVA_ComponentFromStorage)(world, out, h, &ref, type, size);
     return r ? *r : nullptr;
@@ -364,7 +362,7 @@ bool FindEmptySlotLooks(void* world, uint64_t chr, empty_slots::Looks& looks) {
 }
 
 uint8_t GetCampMode(void* world, uint64_t chr) {
-    constexpr uintptr_t TID_ArmorSetState = 0x607e040;
+    constexpr auto TID_ArmorSetState = AddressId::TID_ArmorSetState;
     auto mode = static_cast<uint8_t*>(GetComponentRaw(world, chr, TID_ArmorSetState, 1));
     return mode ? *mode : 0;
 }
@@ -895,10 +893,10 @@ void __fastcall hk_MenuPopulate(void* system, void* ctx) {
 }
 
 // slot VM is the grid's DataContext, even with no TargetObject
-void* BehaviorProperty(void* behavior, uintptr_t property) {
+void* BehaviorProperty(void* behavior, AddressId property) {
     void* token = *At<void**>(property);
     if (!token) return nullptr;
-    return At<void** (*)(void*, void*, unsigned)>(0x45eeb80)(behavior, token, 8);
+    return At<void** (*)(void*, void*, unsigned)>(AddressId::GetDependencyProperty)(behavior, token, 8);
 }
 
 #ifndef SLOTMOG_RELEASE
@@ -911,13 +909,13 @@ bool OpenEmptySlotMenuImpl(uint8_t* behavior, void* sender, uint8_t* args) {
     auto grid = *reinterpret_cast<void**>(behavior + 0xe0);
     if (!grid) EMPTY_FAIL(2);
     using Getter = void* (*)(void*);
-    void* data = At<Getter>(0x45aa4d0)(grid);
-    auto slotVm = static_cast<uint8_t*>(At<Getter>(0x13e0230)(data)); // cast to ls.VMEquipmentSlot
+    void* data = At<Getter>(AddressId::GetDataContext)(grid);
+    auto slotVm = static_cast<uint8_t*>(At<Getter>(AddressId::CastEquipmentSlotVm)(data)); // cast to ls.VMEquipmentSlot
     if (!slotVm) EMPTY_FAIL(3);
     const int slot = slotVm[0x48];
     const uint64_t character = *reinterpret_cast<uint64_t*>(slotVm + 0x120);
     if (!IsPanelSlot(slot)) EMPTY_FAIL(4);
-    auto target = static_cast<void**>(BehaviorProperty(behavior, 0x5f9daf0)); // TargetObject
+    auto target = static_cast<void**>(BehaviorProperty(behavior, AddressId::ContextMenuTargetProperty)); // TargetObject
     const int equippedType = *reinterpret_cast<int*>(slotVm + 0x90);
     const bool empty = equippedType == 0 && target && !*target;
     const bool twoHandedPlaceholder = equippedType == 2 && (slot == 4 || slot == 6);
@@ -931,14 +929,14 @@ bool OpenEmptySlotMenuImpl(uint8_t* behavior, void* sender, uint8_t* args) {
         hasLook = g_slots.count({ guid, slot }) != 0;
     }
 
-    auto player = static_cast<uint8_t**>(BehaviorProperty(behavior, 0x5f9db10)); // Player
-    void* popupType = *At<void**>(0x60d1858);                                   // ls.ContextMenu
+    auto player = static_cast<uint8_t**>(BehaviorProperty(behavior, AddressId::ContextMenuPlayerProperty)); // Player
+    void* popupType = *At<void**>(AddressId::ContextMenuType);                                   // ls.ContextMenu
     if (!player || !*player || !popupType) EMPTY_FAIL(7);
-    void* popup = At<void* (*)(void*, void*)>(0x45d9880)(popupType, sender);
+    void* popup = At<void* (*)(void*, void*)>(AddressId::NoesisCast)(popupType, sender);
     if (!popup) EMPTY_FAIL(8);
     void* collection = *player + 0x310;
-    void* items = At<Getter>(0x141e4a0)(collection);
-    auto emptyTranslation = *At<const uint8_t**>(0x604c2b0);
+    void* items = At<Getter>(AddressId::GetTargetActions)(collection);
+    auto emptyTranslation = *At<const uint8_t**>(AddressId::EmptyTranslationHandle);
     if (!items || !emptyTranslation) EMPTY_FAIL(9);
 
     // RowCreate only looks at the string, icon and flags
@@ -947,15 +945,15 @@ bool OpenEmptySlotMenuImpl(uint8_t* behavior, void* sender, uint8_t* args) {
     memcpy(src + 8, emptyTranslation, 8);
     *reinterpret_cast<uint64_t*>(src + 0x18) = NullHandle;
     src[0x7a] = 1;
-    At<void (*)(void*)>(0x20f0b00)(collection);
+    At<void (*)(void*)>(AddressId::ClearTargetActions)(collection);
     if (!AddRowSEH(collection, src, MA_EmptyChange, "Change Appearance")) EMPTY_FAIL(10);
     if (hasLook) AddRowSEH(collection, src, MA_EmptyRemove, "Remove Appearance");
     {
         std::lock_guard<std::recursive_mutex> lk(g_mx);
         g_emptyMenuTarget = { character, slot };
     }
-    At<void (*)(void*, void*)>(0x4624a40)(popup, items);  // ItemsSource
-    At<void (*)(void*, bool)>(0x138b920)(popup, true);   // IsGeneratedData
+    At<void (*)(void*, void*)>(AddressId::SetItemsSource)(popup, items);  // ItemsSource
+    At<void (*)(void*, bool)>(AddressId::SetGeneratedData)(popup, true);   // IsGeneratedData
     return true; // let it open
 }
 
@@ -1160,16 +1158,12 @@ DWORD WINAPI Init(LPVOID) {
     g_log = _wfopen((g_dir + L"\\slotmog.log").c_str(), L"a");
     g_base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
     Log("---- Slotmog %s loaded, base %p", SLOTMOG_FLAVOR, (void*)g_base);
-    // all of this is for one exact build, stay off on anything else
-    auto dos = reinterpret_cast<IMAGE_DOS_HEADER*>(g_base);
-    auto nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(g_base + dos->e_lfanew);
-    if (nt->FileHeader.TimeDateStamp != kGameStamp || nt->OptionalHeader.SizeOfImage != kGameImageSize) {
-        Log("wrong game build %08lx/%08lx, need %08lx/%08lx (4.1.1.7854485 dx11)",
-            nt->FileHeader.TimeDateStamp, nt->OptionalHeader.SizeOfImage, kGameStamp, kGameImageSize);
+    if (!game_addresses::Resolve(g_base, &Log)) {
+        Log("missing addresses, not starting");
         return 0;
     }
     if (MH_Initialize() != MH_OK) { Log("MH_Initialize failed"); return 0; }
-    struct { uintptr_t rva; void* hk; void** orig; const char* name; } hooks[] = {
+    struct { AddressId address; void* hk; void** orig; const char* name; } hooks[] = {
         { RVA_SlotMaskCallback, (void*)&hk_SlotMaskCallback, (void**)&o_SlotMaskCallback, "slot mask callback" },
         { RVA_EquipVisualBuild, (void*)&hk_EquipVisualBuild, (void**)&o_EquipVisualBuild, "paperdoll equipment visual builder" },
         { RVA_CharVisualBuild, (void*)&hk_CharVisualBuild, (void**)&o_CharVisualBuild, "character visual builder" },
@@ -1183,24 +1177,24 @@ DWORD WINAPI Init(LPVOID) {
         { RVA_PaperdollSlotUpdate, (void*)&hk_PaperdollSlotUpdate, (void**)&o_PaperdollSlotUpdate, "paperdoll slot update" },
     };
     for (auto& m : hooks) {
-        void* tgt = reinterpret_cast<void*>(g_base + m.rva);
+        void* tgt = At<void*>(m.address);
         if (MH_CreateHook(tgt, m.hk, m.orig) != MH_OK) { Log("%s: hook failed", m.name); MH_RemoveHook(MH_ALL_HOOKS); return 0; }
     }
-    if (!empty_slots::Install(g_base, &FindEmptySlotLooks, &GetCampMode)) {
+    if (!empty_slots::Install(&FindEmptySlotLooks, &GetCampMode)) {
         Log("empty slots: hook setup failed");
         MH_RemoveHook(MH_ALL_HOOKS);
         return 0;
     }
-    if (!save_looks::Install(g_base, &CaptureLooks, &RestoreLooks, &Log)) {
+    if (!save_looks::Install(&CaptureLooks, &RestoreLooks, &Log)) {
         Log("per-save: hook setup failed");
         MH_RemoveHook(MH_ALL_HOOKS);
         return 0;
     }
-    if (!net_sync::Install(g_base, { &CaptureLooks, &ApplyHostList, &ApplyPeerOp, &Log }, g_dir))
+    if (!net_sync::Install({ &CaptureLooks, &ApplyHostList, &ApplyPeerOp, &Log }, g_dir))
         Log("net: co-op sync unavailable");
     ui::Install(&Log, g_dir);
 #if defined(SLOTMOG_NOESIS_PROBE) && !defined(SLOTMOG_RELEASE)
-    noesis_probe::Install(g_base, &Log);
+    noesis_probe::Install(&Log);
 #endif
     if (MH_EnableHook(MH_ALL_HOOKS) != MH_OK) {
         save_looks::DisableSessionHook();

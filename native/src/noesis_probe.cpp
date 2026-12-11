@@ -1,6 +1,7 @@
 #if defined(SLOTMOG_NOESIS_PROBE) && !defined(SLOTMOG_RELEASE)
 #include "noesis_probe.h"
 #include "MinHook.h"
+#include "game_addresses.h"
 #include <atomic>
 #include <cstring>
 #include <windows.h>
@@ -9,19 +10,20 @@ namespace noesis_probe
 {
 namespace
 {
-// DX11 4.1.1.7854485, build check has to run first
-constexpr uintptr_t kParseXaml = 0x45c3cc0;
-constexpr uintptr_t kSetDataContext = 0x45aa500;
-constexpr uintptr_t kGetDataContext = 0x45aa4d0;
-constexpr uintptr_t kFindName = 0x45ac330;
-constexpr uintptr_t kGetItemsSource = 0x4624a10;
-constexpr uintptr_t kGetTypeName = 0x45d8230;
-constexpr uintptr_t kUpdateWidgets = 0x20e86e0;
-constexpr uintptr_t kGetChildren = 0x45bfea0;
-constexpr uintptr_t kCollectionCount = 0x45c2c70;
-constexpr uintptr_t kCollectionGet = 0x45c2a60;
-constexpr uintptr_t kCollectionAdd = 0x45c2d10;
-constexpr uintptr_t kCollectionRemove = 0x45c2d80;
+using AddressId = game_addresses::Id;
+// needs the probe signatures resolved first
+constexpr auto kParseXaml = AddressId::ParseXaml;
+constexpr auto kSetDataContext = AddressId::SetDataContext;
+constexpr auto kGetDataContext = AddressId::GetDataContext;
+constexpr auto kFindName = AddressId::FindName;
+constexpr auto kGetItemsSource = AddressId::GetItemsSource;
+constexpr auto kGetTypeName = AddressId::GetTypeName;
+constexpr auto kUpdateWidgets = AddressId::UpdateWidgets;
+constexpr auto kGetChildren = AddressId::GetChildren;
+constexpr auto kCollectionCount = AddressId::CollectionCount;
+constexpr auto kCollectionGet = AddressId::CollectionGet;
+constexpr auto kCollectionAdd = AddressId::CollectionAdd;
+constexpr auto kCollectionRemove = AddressId::CollectionRemove;
 
 constexpr char kXaml[] = R"xaml(<ls:UIWidget
   xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
@@ -53,7 +55,6 @@ using Getter = void* (*)(void*);
 using FindName = void* (*)(void*, const char*);
 using Parse = void** (*)(void**, const char*);
 using UpdateWidgets = void (*)(uint8_t*);
-uintptr_t base;
 ui::LogFn log;
 SetContext setOriginal;
 UpdateWidgets updateOriginal;
@@ -69,9 +70,9 @@ enum class Request
 std::atomic<Request> visibleRequest{Request::None};
 
 template <typename T>
-T At(uintptr_t rva)
+T At(AddressId id)
 {
-    return reinterpret_cast<T>(base + rva);
+    return game_addresses::Get<T>(id);
 }
 
 const char* TypeName(void* component)
@@ -236,9 +237,8 @@ void OnUpdateWidgets(uint8_t* manager)
 }
 }
 
-void Install(uintptr_t imageBase, ui::LogFn logger)
+void Install(ui::LogFn logger)
 {
-    base = imageBase;
     log = logger;
     auto status = MH_CreateHook(At<void*>(kSetDataContext), reinterpret_cast<void*>(&OnSetDataContext),
                                 reinterpret_cast<void**>(&setOriginal));

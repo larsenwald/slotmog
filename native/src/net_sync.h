@@ -28,8 +28,8 @@ struct Callbacks {
 	void (*log)(const char *, ...);
 };
 
-bool Install(uintptr_t base, Callbacks const &cb, std::wstring const &dir); // call before MH_EnableHook
-void Shutdown();                                                            // dev unload only
+bool Install(Callbacks const &cb, std::wstring const &dir); // call before MH_EnableHook
+void Shutdown();                                            // dev unload only
 
 // every frame on the game thread. rev = bump when the list changes, worldChanged = loaded a save or a new level
 void Tick(uint32_t rev, bool worldChanged);

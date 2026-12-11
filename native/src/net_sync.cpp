@@ -14,6 +14,7 @@
 #include <vector>
 #include "MinHook.h"
 #include "net_sync.h"
+#include "game_addresses.h"
 
 namespace net_sync
 {
@@ -21,41 +22,34 @@ namespace
 {
 
 // offsets for 4.1.1.7854485
-constexpr uintptr_t RVA_gEoCClient = 0x5fdb270;       // ecl::EoCClient*; +0x98 GameClient*
-constexpr uintptr_t RVA_gEoCServer = 0x5ff13f0;       // esv::EoCServer*; +0xa8 GameServer*
-constexpr uintptr_t RVA_PeerPreUpdate = 0x402f9f0;    // net::AbstractPeer::PreUpdate(peer, GameTime const*): runs the protocols
-constexpr uintptr_t RVA_VT_GameClient = 0x55f6f78;    // net::GameClient vtable
-constexpr uintptr_t RVA_VT_GameServer = 0x57ebfd8;    // net::GameServer vtable
-constexpr uintptr_t RVA_VT_ClientConnect = 0x5551d28; // eocnet::ClientConnectMessage vtable (slot 1 = Serialize)
-constexpr uintptr_t RVA_AllocGet = 0x40ea530;         // ls::GlobalAllocator::Get()
-constexpr uintptr_t RVA_Alloc = 0x41704e0;            // Alloc(allocator, size, pool, 0, alignment)
-constexpr uintptr_t RVA_Free = 0x41705c0;             // Free(allocator, ptr)
-constexpr size_t OFF_Factory = 0x238;                 // AbstractPeer: Registry*
-constexpr size_t OFF_Protocols = 0x330;               // AbstractPeer: list of Handler* { data, u32 cap, u32 count }
-constexpr size_t OFF_HostPeerId = 0x418;              // host's peer id
-constexpr size_t OFF_ConnectBuild = 0x40;             // ClientConnectMessage: STDString Build
-constexpr size_t OFF_ActivePeers = 0x6d8;             // ActivePeerIds, only filled once the join is done
-constexpr int VT_SendSingle = 24;                     // AbstractPeer::SendMessageSinglePeer(peerId, msg)
-constexpr uint32_t MsgId = 399;                       // vanilla stops at 325, SE uses 400
+using game_addresses::Address;
+using game_addresses::Get;
+using AddressId = game_addresses::Id;
+constexpr size_t OFF_Factory = 0x238;     // AbstractPeer: Registry*
+constexpr size_t OFF_Protocols = 0x330;   // AbstractPeer: list of Handler* { data, u32 cap, u32 count }
+constexpr size_t OFF_HostPeerId = 0x418;  // host's peer id
+constexpr size_t OFF_ConnectBuild = 0x40; // ClientConnectMessage: STDString Build
+constexpr size_t OFF_ActivePeers = 0x6d8; // ActivePeerIds, only filled once the join is done
+constexpr int VT_SendSingle = 24;         // AbstractPeer::SendMessageSinglePeer(peerId, msg)
+constexpr uint32_t MsgId = 399;           // vanilla stops at 325, SE uses 400
 constexpr uint32_t MsgClientConnect = 6;
 constexpr uint32_t Magic = 0x31474d53; // "SMG1"
 constexpr uint32_t MaxPayload = 1u << 20;
 constexpr char Marker[] = " Slotmog_1_";
 
-uintptr_t g_base = 0;
 Callbacks g_cb{};
 char g_suffix[32]; // marker + nonce, so we can spot our own local connection
 
 void *GAlloc(size_t n)
 {
-	auto get = reinterpret_cast<void *(*)()>(g_base + RVA_AllocGet);
-	auto alloc = reinterpret_cast<void *(*)(void *, size_t, int, int, uint64_t)>(g_base + RVA_Alloc);
+	auto get = Get<void *(*)()>(AddressId::NetGetAllocator);
+	auto alloc = Get<void *(*)(void *, size_t, int, int, uint64_t)>(AddressId::NetAlloc);
 	return alloc(get(), n, 2, 0, 8);
 }
 void GFree(void *p)
 {
-	auto get = reinterpret_cast<void *(*)()>(g_base + RVA_AllocGet);
-	reinterpret_cast<void (*)(void *, void *)>(g_base + RVA_Free)(get(), p);
+	auto get = Get<void *(*)()>(AddressId::NetGetAllocator);
+	Get<void (*)(void *, void *)>(AddressId::NetFree)(get(), p);
 }
 
 struct GameStr {
@@ -344,8 +338,8 @@ void addProtocol(uint8_t *peer, bool server)
 void removeProtocolSEH(uint8_t *peer)
 {
 	__try {
-		auto vt = *reinterpret_cast<uintptr_t *>(peer) - g_base;
-		if (vt != RVA_VT_GameClient && vt != RVA_VT_GameServer) return;
+		auto vt = *reinterpret_cast<uintptr_t *>(peer);
+		if (vt != Address(AddressId::NetGameClientVTable) && vt != Address(AddressId::NetGameServerVTable)) return;
 		auto buf = *reinterpret_cast<Handler ***>(peer + OFF_Protocols);
 		auto &size = *reinterpret_cast<uint32_t *>(peer + OFF_Protocols + 12);
 		for (uint32_t i = 0; i < size; i++)
@@ -407,9 +401,9 @@ bool hasPeer(uint8_t *arr, int id)
 
 void peerWork(uint8_t *peer)
 {
-	auto vt = *reinterpret_cast<uintptr_t *>(peer) - g_base;
-	bool server = vt == RVA_VT_GameServer;
-	if (!server && vt != RVA_VT_GameClient) return;
+	auto vt = *reinterpret_cast<uintptr_t *>(peer);
+	bool server = vt == Address(AddressId::NetGameServerVTable);
+	if (!server && vt != Address(AddressId::NetGameClientVTable)) return;
 	auto f = *reinterpret_cast<Registry **>(peer + OFF_Factory);
 	if (!f || f->pools.count <= MsgClientConnect) return;       // not ready
 	if (server && *reinterpret_cast<uint8_t *>(peer + 0x2a2)) { // our server is up so we're the host
@@ -564,9 +558,8 @@ std::string fullPayload()
 
 }
 
-bool Install(uintptr_t base, Callbacks const &cb, std::wstring const &dir)
+bool Install(Callbacks const &cb, std::wstring const &dir)
 {
-	g_base = base;
 	g_cb = cb;
 #ifndef SLOTMOG_RELEASE
 	// dev: put "host", "peer" or "all" in a file called nonet to act like you don't have the mod
@@ -583,12 +576,12 @@ bool Install(uintptr_t base, Callbacks const &cb, std::wstring const &dir)
 	}
 #endif
 	snprintf(g_suffix, sizeof g_suffix, "%s%08lx", Marker, (unsigned long)(GetTickCount() ^ (GetCurrentProcessId() << 12)));
-	if (MH_CreateHook(reinterpret_cast<void *>(base + RVA_PeerPreUpdate), (void *)&hk_PeerPreUpdate, (void **)&o_PeerPreUpdate) != MH_OK) {
+	if (MH_CreateHook(Get<void *>(AddressId::NetPeerPreUpdate), (void *)&hk_PeerPreUpdate, (void **)&o_PeerPreUpdate) != MH_OK) {
 		cb.log("net: hook failed");
 		return false;
 	}
 	// patch the vtable instead of the code, SE hooks the same function
-	g_ccSlot = reinterpret_cast<void **>(base + RVA_VT_ClientConnect) + 1;
+	g_ccSlot = Get<void **>(AddressId::NetClientConnectVTable) + 1;
 	DWORD old;
 	if (!VirtualProtect(g_ccSlot, sizeof(void *), PAGE_READWRITE, &old)) {
 		cb.log("net: vtable protect failed");

@@ -10,6 +10,7 @@
 #include <mutex>
 #include <sstream>
 #include "MinHook.h"
+#include "game_addresses.h"
 #include "save_looks.h"
 extern "C" {
 #include "../third_party/minhook/src/buffer.h"
@@ -17,15 +18,9 @@ extern "C" {
 
 namespace save_looks {
 namespace {
+using AddressId = game_addresses::Id;
 namespace fs = std::filesystem;
 
-constexpr uintptr_t RVA_WritePackage = 0x2a3d1c0;   // void(job*), on a worker thread
-constexpr uintptr_t RVA_PrepareLoad = 0x2a397a0;    // (manager, error, name)
-constexpr uintptr_t RVA_LoadReturn = 0x2f9de72;
-constexpr uintptr_t RVA_NotifyState = 0x188432c;    // void(listener, u32 states[2]), every state change goes through it
-constexpr uintptr_t RVA_NotifyCall = 0x17ef173;     // the client's call to it
-
-uintptr_t g_base = 0;
 Snapshot g_snapshot = nullptr;
 Restore g_restore = nullptr;
 Log g_log = nullptr;
@@ -152,7 +147,7 @@ void __fastcall hk_WritePackage(void* job) {   // not the game thread
 
 void* __fastcall hk_PrepareLoad(uint8_t* manager, uint8_t* error, GameStr const* name) {
     void* r = o_PrepareLoad(manager, error, name);
-    if (reinterpret_cast<uintptr_t>(_ReturnAddress()) != g_base + RVA_LoadReturn || error[4]) return r;
+    if (reinterpret_cast<uintptr_t>(_ReturnAddress()) != game_addresses::Address(AddressId::LoadReturn) || error[4]) return r;
     Records looks;
     try {
         if (auto desc = *reinterpret_cast<uint8_t**>(manager + 0x108)) {
@@ -189,7 +184,7 @@ LONG g_callOriginal = 0, g_callOurs = 0;
 bool g_callPatched = false;
 
 bool SwapCall(LONG from, LONG to) {
-    auto call = reinterpret_cast<uint8_t*>(g_base + RVA_NotifyCall);
+    auto call = game_addresses::Get<uint8_t*>(AddressId::ClientNotifyCall);
     DWORD old;
     if (*call != 0xe8 || !VirtualProtect(call + 1, 4, PAGE_EXECUTE_READWRITE, &old)) return false;
     LONG was = InterlockedCompareExchange(reinterpret_cast<volatile LONG*>(call + 1), to, from);
@@ -199,14 +194,14 @@ bool SwapCall(LONG from, LONG to) {
 }
 
 bool PatchNotifyCall() {
-    auto call = reinterpret_cast<uint8_t*>(g_base + RVA_NotifyCall);
+    auto call = game_addresses::Get<uint8_t*>(AddressId::ClientNotifyCall);
     auto jmp = static_cast<uint8_t*>(AllocateBuffer(call));   // minhook's allocator, has to be within 2 GB
     if (!jmp) return false;
     void* target = (void*)&hk_NotifyState;
     memcpy(jmp, "\xff\x25\0\0\0\0", 6);   // jmp [rip+0]
     memcpy(jmp + 6, &target, 8);
     FlushInstructionCache(GetCurrentProcess(), jmp, 14);
-    o_NotifyState = reinterpret_cast<NotifyState_t>(g_base + RVA_NotifyState);
+    o_NotifyState = game_addresses::Get<NotifyState_t>(AddressId::NotifyState);
     g_callOriginal = (LONG)(reinterpret_cast<uint8_t*>(o_NotifyState) - (call + 5));
     g_callOurs = (LONG)(jmp - (call + 5));
     g_callPatched = SwapCall(g_callOriginal, g_callOurs);
@@ -216,10 +211,10 @@ bool PatchNotifyCall() {
 
 }
 
-bool Install(uintptr_t base, Snapshot snapshot, Restore restore, Log log) {
-    g_base = base; g_snapshot = snapshot; g_restore = restore; g_log = log;
-    return MH_CreateHook((void*)(base + RVA_WritePackage), (void*)&hk_WritePackage, (void**)&o_WritePackage) == MH_OK &&
-           MH_CreateHook((void*)(base + RVA_PrepareLoad), (void*)&hk_PrepareLoad, (void**)&o_PrepareLoad) == MH_OK &&
+bool Install(Snapshot snapshot, Restore restore, Log log) {
+    g_snapshot = snapshot; g_restore = restore; g_log = log;
+    return MH_CreateHook(game_addresses::Get<void*>(AddressId::WritePackage), (void*)&hk_WritePackage, (void**)&o_WritePackage) == MH_OK &&
+           MH_CreateHook(game_addresses::Get<void*>(AddressId::PrepareLoad), (void*)&hk_PrepareLoad, (void**)&o_PrepareLoad) == MH_OK &&
            PatchNotifyCall();
 }
 

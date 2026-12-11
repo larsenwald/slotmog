@@ -19,7 +19,7 @@ using Snapshot = Records (*)();
 using Restore = void (*)(Records const&, bool unloading);
 using Log = void (*)(const char*, ...);
 
-bool Install(uintptr_t base, Snapshot snapshot, Restore restore, Log log);
+bool Install(Snapshot snapshot, Restore restore, Log log);
 bool DisableSessionHook();
 
 }
