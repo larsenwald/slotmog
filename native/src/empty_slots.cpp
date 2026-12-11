@@ -14,6 +14,11 @@ using AddressId = game_addresses::Id;
 
 Callbacks cb{};
 void (*logFn)(const char*, ...) = nullptr;
+#ifdef SLOTMOG_RELEASE
+#define DEV_LOG(...) ((void)0)
+#else
+#define DEV_LOG(...) (logFn ? logFn(__VA_ARGS__) : (void)0)
+#endif
 
 template <class T>
 T Game(AddressId id)
@@ -104,9 +109,8 @@ bool SetWeaponSockets(void* request, void* itemTemplate, uint8_t slot, uint8_t d
         return false;
     Game<SelectSockets>(AddressId::SelectWeaponSockets)(&type, drawn, slot == 4 || slot == 6, 0, 0, slot,
                                                         &Field<uint32_t>(request, 0x10), &Field<uint32_t>(request, 0x14));
-    if (logFn)
-        logFn("empty slot %u: type %016llx%016llx sockets %08x %08x", slot, type.hi, type.lo,
-              Field<uint32_t>(request, 0x10), Field<uint32_t>(request, 0x14));
+    DEV_LOG("empty slot %u: type %016llx%016llx sockets %08x %08x", slot, type.hi, type.lo,
+            Field<uint32_t>(request, 0x10), Field<uint32_t>(request, 0x14));
     return Field<uint32_t>(request, 0x10) != 0xFFFFFFFF;
 }
 
@@ -304,8 +308,8 @@ void AddWorldLooks(void* out, void* world, void* input, void* resources, const W
                                : FillVisuals(&request, itemTemplate, &Field<uint64_t>(context.characterTemplate, 0x2d0), slot);
         if (built)
             submit(request, slot);
-        else if (logFn && IsWeaponSlot(slot))
-            logFn("empty slot %u: no request built", slot);
+        else if (IsWeaponSlot(slot))
+            DEV_LOG("empty slot %u: no request built", slot);
         Game<void (*)(void*)>(AddressId::DestroyVisualRequest)(&request);
     }
 }
