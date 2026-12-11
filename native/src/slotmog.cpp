@@ -74,6 +74,7 @@ constexpr auto TID_InventoryContainer = AddressId::TID_InventoryContainer; // { 
 constexpr auto RVA_gTranslatedStringRepository = AddressId::gTranslatedStringRepository;
 constexpr auto TID_Paperdoll = AddressId::TID_Paperdoll;   // ecl::PaperdollComponent { Entity; bool Combat } size 0x10
 constexpr size_t OFF_ItemTemplate = 0x40;               // ecl::Item -> ItemTemplate*
+constexpr size_t OFF_TemplateEquipmentType = 0x578;     // ItemTemplate: OverrideableProperty<Guid> EquipmentTypeID (loader 0x140f42150)
 constexpr size_t OFF_StringTableMain = 0xC600;          // GlobalStringTable -> Main
 constexpr uint64_t NullHandle = 0xffc0000000000000ull;
 
@@ -98,7 +99,8 @@ bool g_netWorldChanged = false;
 std::unordered_map<std::string, uint32_t> g_templateIds; // one FixedString per guid, kept
 struct MenuTarget { uint64_t chr = 0; int slot = -1; };
 MenuTarget g_menuTarget, g_emptyMenuTarget;
-struct Applied { SlotKey key; uint32_t origId; uint32_t lookId; };
+// EquipmentTypeID decides where the weapon hangs and the animation set. client only
+struct Applied { SlotKey key; uint32_t origId; uint32_t lookId; Guid origType{}; Guid lookType{}; };
 std::unordered_map<uint64_t, Applied> g_applied;        // items we touched
 std::map<SlotKey, uint64_t> g_seen;                     // last item per (character, slot)
 
@@ -380,8 +382,19 @@ Look const* LookForItem(uint64_t item) {
     return LookAt(EquippedAt(item));
 }
 
+Guid* EquipmentTypeOf(uint64_t item) { return reinterpret_cast<Guid*>(GetComponentRaw(g_world, item, TID_Equipable, 0x18)); }
+
+// weapons + instrument, their type changes how they're held
+bool TypeFollowsLook(int slot) { return (slot >= 3 && slot <= 6) || slot == 16; }
+
+Guid LookEquipmentType(Look const& look) {
+    if (!look.tmpl) return {};
+    return *reinterpret_cast<Guid*>(static_cast<uint8_t*>(look.tmpl) + OFF_TemplateEquipmentType);
+}
+
 void RestoreItem(uint64_t item, Applied const& a) {
     if (uint32_t* rt = GovTemplateId(item)) { if (*rt == a.lookId) *rt = a.origId; }
+    if (a.lookType != Guid{}) if (Guid* t = EquipmentTypeOf(item)) { if (*t == a.lookType) *t = a.origType; }
     Log("item %016llx: own look restored (slot %d of %016llx)", item, a.key.second, a.key.first);
 }
 
@@ -391,7 +404,14 @@ void ApplyItem(uint64_t item, Look const& look, SlotKey key) {
     auto it = g_applied.find(item);
     uint32_t orig = it != g_applied.end() ? it->second.origId : *rt;
     *rt = look.id;
-    g_applied[item] = { key, orig, look.id };
+    Applied a{ key, orig, look.id };
+    if (it != g_applied.end()) a.origType = it->second.origType;
+    Guid* type = EquipmentTypeOf(item);
+    if (type && it == g_applied.end()) a.origType = *type;
+    Guid want = TypeFollowsLook(key.second) ? LookEquipmentType(look) : Guid{};
+    if (type && want != Guid{} && a.origType != Guid{}) { a.lookType = want; *type = want; }
+    else if (type && it != g_applied.end() && it->second.lookType != Guid{} && *type == it->second.lookType) *type = a.origType;
+    g_applied[item] = a;
     Log("item %016llx: shows %s (slot %d of %016llx)", item, look.guid.c_str(), key.second, key.first);
 }
 
@@ -412,6 +432,11 @@ void SyncItem(uint64_t item) {
     auto ap = g_applied.find(item);
     if (look) {
         if (ap == g_applied.end() || ap->second.lookId != look->id || ap->second.key != key) ApplyItem(item, *look, key);
+        else if (ap->second.lookType != Guid{}) {
+            // server resends this whenever the item changes so set it every build
+            Guid* t = EquipmentTypeOf(item);
+            if (t && *t != ap->second.lookType) { ap->second.origType = *t; *t = ap->second.lookType; }
+        }
     } else if (ap != g_applied.end()) {
         RestoreItem(item, ap->second);
         g_applied.erase(ap);
@@ -1098,6 +1123,21 @@ void UpdatePanel() {
     else { ui::model.open = open; ui::model.chr = chr; }   // closed, skip
 }
 
+// if the server resends EquipableComponent we lose the look's type. check a few times a second
+void KeepLookTypesSEH() {
+    __try {
+        for (auto& [item, a] : g_applied) {
+            if (a.lookType == Guid{}) continue;
+            Guid* t = EquipmentTypeOf(item);
+            if (!t || *t == a.lookType) continue;
+            a.origType = *t;
+            *t = a.lookType;
+            g_reload.insert(a.key.first);
+            Log("item %016llx: look's weapon type put back", item);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { Log("weapon types: crashed"); }
+}
+
 void __fastcall hk_ReloadProc(uint8_t* system, void** worldRef) {
     {
         std::lock_guard<std::recursive_mutex> lk(g_mx);
@@ -1117,6 +1157,8 @@ void __fastcall hk_ReloadProc(uint8_t* system, void** worldRef) {
         UpdatePanel();
         bool wc = std::exchange(g_netWorldChanged, false);
         net_sync::Tick(g_rev, wc);
+        static unsigned frame = 0;
+        if (++frame % 10 == 0) { std::lock_guard<std::recursive_mutex> lk(g_mx); if (!g_applied.empty()) KeepLookTypesSEH(); }
     }
     std::vector<uint64_t> rl;
     std::map<uint64_t, std::vector<uint8_t>> pds;
