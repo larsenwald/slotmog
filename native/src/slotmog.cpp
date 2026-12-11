@@ -951,11 +951,11 @@ bool OpenEmptySlotMenuImpl(uint8_t* behavior, void* sender, uint8_t* args) {
     src[0x7a] = 1;
     At<void (*)(void*)>(AddressId::ClearTargetActions)(collection);
     if (!AddRowSEH(collection, src, MA_EmptyChange, "Change Appearance")) EMPTY_FAIL(10);
-    if (hasLook) {
-        AddRowSEH(collection, src, MA_EmptyRemove, "Remove Appearance");
-        if (slot != 0 && slot != 16)
-            AddRowSEH(collection, src, hidden ? MA_EmptyShow : MA_EmptyHide, hidden ? "Show" : "Hide");
-    }
+    if (hasLook) AddRowSEH(collection, src, MA_EmptyRemove, "Remove Appearance");
+    // no point hiding nothing. Show always has to be there though, you can end up hidden with no look if you
+    // hide an item and then take it off
+    if ((hasLook || hidden) && slot != 0 && slot != 16)
+        AddRowSEH(collection, src, hidden ? MA_EmptyShow : MA_EmptyHide, hidden ? "Show" : "Hide");
     {
         std::lock_guard<std::recursive_mutex> lk(g_mx);
         g_emptyMenuTarget = { character, slot };
