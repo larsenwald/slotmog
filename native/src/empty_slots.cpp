@@ -97,6 +97,20 @@ struct TypeGuid
 // read it from, so call the game's socket selector ourselves with the look's type. Always sheathed.
 using SelectSockets = void (*)(const TypeGuid*, uint8_t drawn, uint8_t offHand, uint8_t versatile, uint8_t twoHanded,
                                uint8_t slot, uint32_t* bone, uint32_t* sourceBone);
+bool IsShieldType(const TypeGuid& type)
+{
+    return type.lo == 0x40fc6cebfac6dd3aull && type.hi == 0xd98ac33c6f3991e8ull;
+}
+
+bool IsShield(void* itemTemplate)
+{
+    TypeGuid type = Field<TypeGuid>(itemTemplate, TemplateEquipmentType);
+    if (!type.lo && !type.hi)
+        if (void* root = RootTemplate(itemTemplate))
+            type = Field<TypeGuid>(root, TemplateEquipmentType);
+    return IsShieldType(type);
+}
+
 bool SetWeaponSockets(void* request, void* itemTemplate, uint8_t slot, uint8_t drawn)
 {
     TypeGuid type = Field<TypeGuid>(itemTemplate, TemplateEquipmentType);
@@ -222,6 +236,27 @@ void PutWorldRequest(void* map, uint8_t slot, VisualRequest& request)
     Game<CopyVisuals>(AddressId::MoveVisualRequest)(&entry, &request); // move engine arrays
 }
 
+void SubmitWorldRequest(void* out, void* input, void* resources, uint64_t character, void* slots, VisualRequest& request,
+                        uint8_t slot)
+{
+    auto resource = Field<uint32_t>(resources, 0);
+    Game<SetFixedString>(AddressId::AssignFixedString)(&Field<uint32_t>(&request, 0x18), &resource);
+    Field<uint64_t>(&request, 0x20) = character;
+    Field<uint16_t>(&request, 0x50) = 0x1d;
+    uint8_t& visualFlags = Field<uint8_t>(&request, 0x53);
+    visualFlags = (visualFlags & 0xe5) | 2;
+    if (!Field<void*>(input, 0x60))
+        visualFlags |= 0x10;
+    if (slots && (Field<uint8_t>(slots, 0x40) & 1))
+        visualFlags |= 8;
+    // Switching weapon sets is an update, not a full rebuild, and updates skip a request with no item if the old entry
+    // was empty. Mark it like a full rebuild does.
+    if (IsWeaponSlot(slot))
+        visualFlags |= 8;
+    Field<uint8_t>(&request, 0x54) = slot;
+    PutWorldRequest(out, slot, request);
+}
+
 void AddWorldLooks(void* out, void* world, void* input, void* resources, const WorldContext& context)
 {
     if (!context.characterTemplate || !world || !resources)
@@ -252,22 +287,7 @@ void AddWorldLooks(void* out, void* world, void* input, void* resources, const W
     }
     auto submit = [&](VisualRequest& request, uint8_t slot)
     {
-        auto resource = Field<uint32_t>(resources, 0);
-        Game<SetFixedString>(AddressId::AssignFixedString)(&Field<uint32_t>(&request, 0x18), &resource);
-        Field<uint64_t>(&request, 0x20) = character;
-        Field<uint16_t>(&request, 0x50) = 0x1d;
-        uint8_t& visualFlags = Field<uint8_t>(&request, 0x53);
-        visualFlags = (visualFlags & 0xe5) | 2;
-        if (!Field<void*>(input, 0x60))
-            visualFlags |= 0x10;
-        if (slots && (Field<uint8_t>(slots, 0x40) & 1))
-            visualFlags |= 8;
-        // Switching weapon sets is an update, not a full rebuild, and updates skip a request with no item if the old entry
-        // was empty. Mark it like a full rebuild does.
-        if (IsWeaponSlot(slot))
-            visualFlags |= 8;
-        Field<uint8_t>(&request, 0x54) = slot;
-        PutWorldRequest(out, slot, request);
+        SubmitWorldRequest(out, input, resources, character, slots, request, slot);
     };
     if (hideOtherSet)
     {
@@ -384,13 +404,62 @@ void SetLog(void (*log)(const char*, ...))
     logFn = log;
 }
 
+// the game has nowhere to put a shield so it just vanishes. every skeleton has a Dummy_Sheath_Shield bone that
+// nothing uses though, hang it there
+SelectSockets originalSelectSockets;
+void SelectSocketsWithShield(const TypeGuid* type, uint8_t drawn, uint8_t offHand, uint8_t versatile, uint8_t twoHanded,
+                             uint8_t slot, uint32_t* bone, uint32_t* sourceBone)
+{
+    originalSelectSockets(type, drawn, offHand, versatile, twoHanded, slot, bone, sourceBone);
+    if (drawn || !type || !IsShieldType(*type))
+        return;
+    static uint32_t shieldBone = 0xFFFFFFFF;
+    if (shieldBone == 0xFFFFFFFF && cb.fixedString)
+        shieldBone = cb.fixedString("Dummy_Sheath_Shield");
+    if (shieldBone != 0xFFFFFFFF)
+        Game<SetFixedString>(AddressId::AssignFixedString)(bone, &shieldBone);
+}
+
 bool Install(const Callbacks& callbacks)
 {
     cb = callbacks;
-    return MH_CreateHook(Game<void*>(AddressId::ResolveWorldCharacter), &CaptureWorldCharacter,
+    return MH_CreateHook(Game<void*>(AddressId::SelectWeaponSockets), &SelectSocketsWithShield,
+                         reinterpret_cast<void**>(&originalSelectSockets)) == MH_OK &&
+           MH_CreateHook(Game<void*>(AddressId::ResolveWorldCharacter), &CaptureWorldCharacter,
                          reinterpret_cast<void**>(&originalWorldCharacter)) == MH_OK &&
            MH_CreateHook(Game<void*>(AddressId::IterateEquipment), &MaskIterator,
                          reinterpret_cast<void**>(&originalIterate)) == MH_OK;
+}
+
+// put away shields aren't in the slot map. add it back on its sheath bone if the melee set is showing
+void AddSheathedShield(void* out, void* world, void* input, void* resources, const WorldContext& context)
+{
+    constexpr uint8_t slot = 4;
+    if (!context.characterTemplate || !world || !resources || !cb.itemTemplates)
+        return;
+    auto owner = Field<uint64_t*>(input, 0x70);
+    uint64_t character = owner ? *owner : Field<uint64_t>(input, 0x80);
+    if (!IsValid(character))
+        return;
+    auto slots = Field<void*>(input, 0);
+    auto inMap = static_cast<uint64_t*>(MapValue<uint8_t>(slots, slot));
+    if (inMap && IsValid(*inMap))
+        return;
+    uint64_t item = NullItem;
+    Game<FindEquipment>(AddressId::FindEquippedItem)(&item, world, &character, slot, false);
+    if (!IsValid(item) || RangedSetActive(world, character, slots))
+        return;
+    if (!Game<SlotVisible>(AddressId::IsEquipmentVisible)(cb.campMode(world, character), slot, context.bodyFlags))
+        return;
+    void* real = nullptr;
+    void* shown = cb.itemTemplates(item, &real);
+    if (!shown || !real || !IsShield(real))
+        return;
+    VisualRequest request;
+    Game<InitRequest>(AddressId::InitVisualRequest)(&request);
+    if (FillWeaponVisual(&request, shown, slot) && SetWeaponSockets(&request, shown, slot, 0))
+        SubmitWorldRequest(out, input, resources, character, slots, request, slot);
+    Game<void (*)(void*)>(AddressId::DestroyVisualRequest)(&request);
 }
 
 void* BuildWorld(void* out, void** world, void* input, void* resources, void* fallback, void* callbacks,
@@ -402,6 +471,7 @@ void* BuildWorld(void* out, void** world, void* input, void* resources, void* fa
     original(out, world, input, resources, fallback, callbacks);
     worldContext = previous;
     AddWorldLooks(out, *world, input, resources, context);
+    AddSheathedShield(out, *world, input, resources, context);
     return out;
 }
 

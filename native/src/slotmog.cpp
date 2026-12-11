@@ -547,6 +547,22 @@ uint8_t __fastcall hk_ItemVisualKind(void* worldRef, uint64_t* item) {
     return o_ItemVisualKind(worldRef, item);
 }
 
+void* ItemTemplatesLockedSEH(uint64_t item, void** real) {
+    __try {
+        *real = FindTemplate(RealTemplateId(item));
+        if (!*real || HiddenItem(item)) return nullptr;
+        Look const* look = LookForItem(item);
+        return look && look->tmpl ? look->tmpl : *real;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return nullptr; }
+}
+
+// template shown + own one. nullptr if hidden
+void* ItemTemplates(uint64_t item, void** real) {
+    std::lock_guard<std::recursive_mutex> lk(g_mx);
+    *real = nullptr;
+    return g_world ? ItemTemplatesLockedSEH(item, real) : nullptr;
+}
+
 void* LookTemplateForLockedSEH(uint64_t item) {
     __try { auto l = LookForItem(item); return l ? l->tmpl : nullptr; } __except (EXCEPTION_EXECUTE_HANDLER) { return nullptr; }
 }
@@ -1263,7 +1279,7 @@ DWORD WINAPI Init(LPVOID) {
 #ifndef SLOTMOG_RELEASE
     empty_slots::SetLog(&Log);
 #endif
-    if (!empty_slots::Install({ &FindEmptySlotLooks, &GetCampMode, &HeldTwoHanded, &SelectedWeaponSet })) {
+    if (!empty_slots::Install({ &FindEmptySlotLooks, &GetCampMode, &HeldTwoHanded, &SelectedWeaponSet, &MakeFixedString, &ItemTemplates })) {
         Log("empty slots: hook setup failed");
         MH_RemoveHook(MH_ALL_HOOKS);
         return 0;
