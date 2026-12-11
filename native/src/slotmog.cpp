@@ -827,7 +827,10 @@ void RefreshPaperdoll(uint64_t chr, void* world, std::vector<uint8_t> const& slo
 // remember the collection and item while the game fills the menu, then add our rows with its row builder.
 // ids start at kMenuBase. when one is clicked the game gets -1 and just closes the menu
 constexpr int kMenuBase = 1000;
-enum MenuAction { MA_Change = kMenuBase, MA_Remove, MA_Hide, MA_Show, MA_EmptyChange, MA_EmptyRemove };
+enum MenuAction {
+    MA_Change = kMenuBase, MA_Remove, MA_Hide, MA_Show,
+    MA_EmptyChange, MA_EmptyRemove, MA_EmptyHide, MA_EmptyShow
+};
 struct MenuBuild { void* coll = nullptr; uint64_t item = NullHandle; uint8_t src[0x80]; bool haveSrc = false; };
 thread_local MenuBuild t_menu;
 
@@ -921,12 +924,13 @@ bool OpenEmptySlotMenuImpl(uint8_t* behavior, void* sender, uint8_t* args) {
     const bool twoHandedPlaceholder = equippedType == 2 && (slot == 4 || slot == 6);
     if (!empty && !twoHandedPlaceholder) EMPTY_FAIL(5);
 
-    bool hasLook;
+    bool hasLook, hidden;
     {
         std::lock_guard<std::recursive_mutex> lk(g_mx);
         Guid guid;
         if (!UuidOf(character, guid)) EMPTY_FAIL(6);
         hasLook = g_slots.count({ guid, slot }) != 0;
+        hidden = g_hidden.count({ guid, slot }) != 0;
     }
 
     auto player = static_cast<uint8_t**>(BehaviorProperty(behavior, AddressId::ContextMenuPlayerProperty)); // Player
@@ -947,7 +951,11 @@ bool OpenEmptySlotMenuImpl(uint8_t* behavior, void* sender, uint8_t* args) {
     src[0x7a] = 1;
     At<void (*)(void*)>(AddressId::ClearTargetActions)(collection);
     if (!AddRowSEH(collection, src, MA_EmptyChange, "Change Appearance")) EMPTY_FAIL(10);
-    if (hasLook) AddRowSEH(collection, src, MA_EmptyRemove, "Remove Appearance");
+    if (hasLook) {
+        AddRowSEH(collection, src, MA_EmptyRemove, "Remove Appearance");
+        if (slot != 0 && slot != 16)
+            AddRowSEH(collection, src, hidden ? MA_EmptyShow : MA_EmptyHide, hidden ? "Show" : "Hide");
+    }
     {
         std::lock_guard<std::recursive_mutex> lk(g_mx);
         g_emptyMenuTarget = { character, slot };
@@ -976,7 +984,7 @@ void* __fastcall hk_ActionSelected(void* self, void* out, uint64_t* evt) {
             void* type = (*reinterpret_cast<TypeOf_t*>(*reinterpret_cast<uint8_t**>(evt) + 0x10))(evt);
             if (type == At<void*(__fastcall*)(int)>(RVA_ActionSelectedEventType)(0)) {
                 int id = reinterpret_cast<int*>(evt + 2)[0];
-                if (id >= MA_Change && id <= MA_EmptyRemove) idp = reinterpret_cast<int*>(evt + 2);
+                if (id >= MA_Change && id <= MA_EmptyShow) idp = reinterpret_cast<int*>(evt + 2);
             }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) { idp = nullptr; }
@@ -997,7 +1005,7 @@ void OnMenuAction(int id) {
     MenuTarget t;
     {
         std::lock_guard<std::recursive_mutex> lk(g_mx);
-        t = id == MA_EmptyChange || id == MA_EmptyRemove ? g_emptyMenuTarget : g_menuTarget;
+        t = id >= MA_EmptyChange ? g_emptyMenuTarget : g_menuTarget;
     }
     if (t.slot < 0) return;
     Log("menu: action %d on slot %d of %016llx", id, t.slot, t.chr);
@@ -1007,7 +1015,9 @@ void OnMenuAction(int id) {
     case MA_Change: ui::pickRequest = { t.chr, t.slot }; break;
     case MA_EmptyRemove:
     case MA_Remove: ui::actions.push_back({ t.chr, t.slot, ui::Action::Clear }); break;
+    case MA_EmptyHide:
     case MA_Hide: ui::actions.push_back({ t.chr, t.slot, ui::Action::Hide }); break;
+    case MA_EmptyShow:
     case MA_Show: ui::actions.push_back({ t.chr, t.slot, ui::Action::Show }); break;
     }
 }
