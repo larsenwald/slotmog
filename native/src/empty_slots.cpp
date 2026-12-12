@@ -465,9 +465,52 @@ const uint32_t* FamilyOf(const uint64_t type[2])
     return record ? reinterpret_cast<const uint32_t*>(record + 0x1c) : nullptr;
 }
 
+// 2H stance families. These only have a stance when the off hand is empty
+bool TwoHandedFamily(uint32_t family)
+{
+    static uint32_t families[7]{};
+    static bool ready = false;
+    if (!ready)
+    {
+        if (!cb.fixedString)
+            return false;
+        const char* names[] = {"Sword2H", "Polearm2H", "Generic2H", "Staff2H", "Spear2H", "Bow2H", "Crossbow2H"};
+        for (int i = 0; i < 7; ++i)
+            families[i] = cb.fixedString(names[i]);
+        ready = true;
+    }
+    for (uint32_t f : families)
+        if (f == family && f != 0xFFFFFFFF)
+            return true;
+    return false;
+}
+
+// there's no greatsword + shield stance, it fell back to the 2H one and the off hand looked broken. use the real
+// weapon's family
+void RealMainFamilyBesideOffHand(uint64_t* main, uint64_t* off, uint32_t* outMain)
+{
+    if (!outMain || !main || !off || !IsValid(*main) || !IsValid(*off) || !cb.itemTemplates)
+        return;
+    if (!TwoHandedFamily(*outMain))
+        return;
+    void* real = nullptr;
+    cb.itemTemplates(*main, &real);
+    if (!real)
+        return;
+    uint64_t type[2];
+    if (!TemplateType(real, type))
+        return;
+    const uint32_t* family = FamilyOf(type);
+    if (!family || TwoHandedFamily(*family))
+        return;
+    Game<SetFixedString>(AddressId::AssignFixedString)(outMain, family);
+    DEV_LOG("stance: 2H look + off hand, using the real weapon");
+}
+
 void ResolveFamiliesWithLooks(void* context, uint64_t* main, uint64_t* off, uint32_t* outMain, uint32_t* outOff)
 {
     originalResolveFamilies(context, main, off, outMain, outOff);
+    RealMainFamilyBesideOffHand(main, off, outMain);
     const uint64_t character = stanceCharacter;
     if (!IsValid(character) || !cb.itemType || !cb.twoHandedType)
         return;
