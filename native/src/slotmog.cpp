@@ -391,6 +391,26 @@ bool ItemType(void* world, uint64_t item, uint64_t type[2]) {
     return true;
 }
 
+Guid* EquipmentTypeOf(uint64_t item);
+
+bool CrossmogItemLockedSEH(const void* equipable, uint64_t* character, uint8_t* slot, uint32_t* weaponFlags) {
+    __try {
+        for (auto const& [item, a] : g_applied) {
+            if (a.lookType == Guid{} || EquipmentTypeOf(item) != equipable) continue;
+            *character = a.key.first; *slot = static_cast<uint8_t>(a.key.second);
+            auto weapon = static_cast<uint8_t*>(GetComponentRaw(g_world, item, TID_Weapon, 0x50));
+            *weaponFlags = weapon ? *reinterpret_cast<uint32_t*>(weapon + 0x30) : 0;
+            return true;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return false;
+}
+
+bool CrossmogItem(const void* equipable, uint64_t* character, uint8_t* slot, uint32_t* weaponFlags) {
+    std::lock_guard<std::recursive_mutex> lk(g_mx);
+    return g_world && CrossmogItemLockedSEH(equipable, character, slot, weaponFlags);
+}
+
 bool HeldTwoHanded(void* world, uint64_t item) {
     uint64_t type[2];
     return ItemType(world, item, type) && TwoHandedType(type);
@@ -1289,7 +1309,7 @@ DWORD WINAPI Init(LPVOID) {
 #ifndef SLOTMOG_RELEASE
     empty_slots::SetLog(&Log);
 #endif
-    if (!empty_slots::Install({ &FindEmptySlotLooks, &GetCampMode, &HeldTwoHanded, &SelectedWeaponSet, &MakeFixedString, &ItemTemplates, &ItemType, &TwoHandedType })) {
+    if (!empty_slots::Install({ &FindEmptySlotLooks, &GetCampMode, &HeldTwoHanded, &SelectedWeaponSet, &MakeFixedString, &ItemTemplates, &ItemType, &TwoHandedType, &CrossmogItem })) {
         Log("empty slots: hook setup failed");
         MH_RemoveHook(MH_ALL_HOOKS);
         return 0;

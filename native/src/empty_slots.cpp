@@ -429,9 +429,29 @@ void SetLog(void (*log)(const char*, ...))
 // the game has nowhere to put a shield so it just vanishes. every skeleton has a Dummy_Sheath_Shield bone that
 // nothing uses though, hang it there
 SelectSockets originalSelectSockets;
+bool OneHandedGrip(const TypeGuid* type, uint8_t slot);
+
 void SelectSocketsWithShield(const TypeGuid* type, uint8_t drawn, uint8_t offHand, uint8_t versatile, uint8_t twoHanded,
                              uint8_t slot, uint32_t* bone, uint32_t* sourceBone)
 {
+    // versatile flag here really means "held in one hand". game sets it from the real weapon so a greataxe look
+    // ended up in the shield hand
+    if (drawn && !offHand && type && (slot == 3 || slot == 5))
+    {
+        const bool oneHanded = OneHandedGrip(type, slot);
+        if (oneHanded != (versatile != 0) && cb.crossmogItem)
+        {
+            uint64_t character;
+            uint8_t itemSlot;
+            uint32_t flags;
+            if (cb.crossmogItem(type, &character, &itemSlot, &flags))
+            {
+                versatile = oneHanded;
+                if (oneHanded)
+                    twoHanded = 0;
+            }
+        }
+    }
     originalSelectSockets(type, drawn, offHand, versatile, twoHanded, slot, bone, sourceBone);
     if (drawn || !type || !IsShieldType(*type))
         return;
@@ -458,11 +478,12 @@ void PickPaperdollAnimationSet(uint64_t* context, char a, char b, uint32_t* out,
     stanceCharacter = previous;
 }
 
-// WeaponType_OneHanded of an equipment type
-const uint32_t* FamilyOf(const uint64_t type[2])
+// WeaponType_OneHanded (+0x1c)
+// WeaponType_TwoHanded (+0x20)
+const uint32_t* FamilyOf(const uint64_t type[2], bool twoHandedFamily = false)
 {
     auto record = Game<uint8_t* (*)(const uint64_t*)>(AddressId::FindEquipmentType)(type);
-    return record ? reinterpret_cast<const uint32_t*>(record + 0x1c) : nullptr;
+    return record ? reinterpret_cast<const uint32_t*>(record + (twoHandedFamily ? 0x20 : 0x1c)) : nullptr;
 }
 
 // 2H stance families. These only have a stance when the off hand is empty
@@ -527,7 +548,8 @@ void ResolveFamiliesWithLooks(void* context, uint64_t* main, uint64_t* off, uint
     const uint8_t mainSlot = selected == 1 ? 5 : 3, offSlot = mainSlot + 1;
     const bool mainReal = main && IsValid(*main), offReal = off && IsValid(*off);
     uint64_t mainType[2]{}, offType[2]{};
-    const bool mainLook = !mainReal && looks.templates[mainSlot] && TemplateType(looks.templates[mainSlot], mainType);
+    const bool mainLook = !mainReal && looks.templates[mainSlot] && !(offReal && LookTakesBothHands(looks.templates[mainSlot])) &&
+                          TemplateType(looks.templates[mainSlot], mainType);
     bool mainTwoHanded = false;
     if (mainReal)
     {
@@ -552,6 +574,35 @@ void ResolveFamiliesWithLooks(void* context, uint64_t* main, uint64_t* off, uint
     if (offLook)
         assign(outOff, FamilyOf(offType));
     DEV_LOG("paperdoll stance: main %s off %s", mainLook ? "look" : (mainReal ? "item" : "-"), offLook ? "look" : (offReal ? "item" : "-"));
+}
+
+// same grip the stance code above picks
+bool OneHandedGrip(const TypeGuid* type, uint8_t slot)
+{
+    if (!cb.crossmogItem)
+        return false;
+    uint64_t character;
+    uint8_t itemSlot;
+    uint32_t flags;
+    if (!cb.crossmogItem(type, &character, &itemSlot, &flags) || itemSlot != slot)
+        return false;
+    auto global = *Game<uint8_t**>(AddressId::ClientSingleton);
+    void* world = global ? Field<void*>(global, 0x1a8) : nullptr;
+    if (!world)
+        return false;
+    const uint8_t other = slot + 1;
+    bool otherHeld = HasItem(world, character, other);
+    const uint64_t lookType[2] = {type->lo, type->hi};
+    if (!otherHeld && !worldContext && !(cb.twoHandedType && cb.twoHandedType(lookType)))
+    { // paperdoll: off-hand look
+        Looks looks;
+        otherHeld = cb.findLooks(world, character, looks) && looks.templates[other] &&
+                    Game<SlotVisible>(AddressId::IsEquipmentVisible)(cb.campMode(world, character), other, 0);
+    }
+    if (otherHeld)
+        return true;
+    const uint32_t* family = FamilyOf(lookType, (flags & 0xc00) != 0); // Twohanded | Versatile
+    return family && !TwoHandedFamily(*family);
 }
 
 bool Install(const Callbacks& callbacks)
@@ -651,8 +702,12 @@ void AddPaperdollLook(void* request, uint8_t slot, void* params)
         if (!IsValid(main) && LookTakesBothHands(looks.templates[slot - 1]))
             return;
     }
+    // can't hold a 2H look next to a real off hand item, keep it put away
+    uint8_t drawn = (flags >> 3) & 1;
+    if ((slot == 3 || slot == 5) && LookTakesBothHands(itemTemplate) && HasItem(world, character, slot + 1))
+        drawn = 0;
     if (FillWeaponVisual(request, itemTemplate, slot))
-        SetWeaponSockets(request, itemTemplate, slot, (flags >> 3) & 1);
+        SetWeaponSockets(request, itemTemplate, slot, drawn);
 }
 
 }

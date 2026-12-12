@@ -23,6 +23,8 @@ struct Callbacks
                                                                // own one. nullptr if the slot is hidden
     bool (*itemType)(void* world, uint64_t item, uint64_t type[2]);
     bool (*twoHandedType)(const uint64_t type[2]); // a type that always takes both hands
+    // item with another type's look: owner, slot and its real flags
+    bool (*crossmogItem)(const void* equipable, uint64_t* character, uint8_t* slot, uint32_t* weaponFlags);
 };
 
 bool Install(const Callbacks& callbacks);
