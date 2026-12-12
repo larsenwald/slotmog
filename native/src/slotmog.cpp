@@ -1363,7 +1363,7 @@ DWORD WINAPI Init(LPVOID) {
 }
 
 #ifndef SLOTMOG_RELEASE
-// for unloading it while the game runs
+// dev loader calls this before FreeLibrary
 extern "C" __declspec(dllexport) DWORD WINAPI SlotmogShutdown(LPVOID) {
     if (!save_looks::DisableSessionHook()) {
         Log("per-save: session hook is stuck");
