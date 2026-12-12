@@ -372,7 +372,7 @@ Guid TypeGuid(const char* text) {   // string -> raw uuid
     return { lo, hi };
 }
 
-bool HeldTwoHanded(void* world, uint64_t item) {
+bool TwoHandedType(uint64_t const type[2]) {
     static const Guid kTwoHanded[] = {
         TypeGuid("5e004b79-461d-4617-bb0f-eef0e0ae1232"), TypeGuid("62ff4f7c-0724-43fa-997b-ef0c486a5573"),   // Glaive, Greataxe
         TypeGuid("4df07ab5-44a3-421e-b4bc-598c49d6cfc8"), TypeGuid("8ac2eb82-8563-4657-8c4c-1507573978d7"),   // Greatclub, Greatsword
@@ -380,10 +380,20 @@ bool HeldTwoHanded(void* world, uint64_t item) {
         TypeGuid("f0953501-75b1-43a3-8699-e2d58fd101e8"), TypeGuid("bf90a760-4f63-416d-969d-0ec12872e8d5"),   // LightCrossbow, Longbow
         TypeGuid("7c6a4c59-273f-4b9a-b159-bf29f182f46a"), TypeGuid("520bf44f-b723-4e61-8d59-19ba47a7c1ca"),   // Maul, Shortbow
     };
-    auto type = static_cast<Guid*>(GetComponentRaw(world, item, TID_Equipable, 0x18));
-    if (!type) return false;
-    for (Guid const& g : kTwoHanded) if (*type == g) return true;
+    for (Guid const& g : kTwoHanded) if (g.first == type[0] && g.second == type[1]) return true;
     return false;
+}
+
+bool ItemType(void* world, uint64_t item, uint64_t type[2]) {
+    auto t = static_cast<Guid*>(GetComponentRaw(world, item, TID_Equipable, 0x18));
+    if (!t) return false;
+    type[0] = t->first; type[1] = t->second;
+    return true;
+}
+
+bool HeldTwoHanded(void* world, uint64_t item) {
+    uint64_t type[2];
+    return ItemType(world, item, type) && TwoHandedType(type);
 }
 
 int SelectedWeaponSet(void* world, uint64_t chr) {   // 0 melee, 1 ranged
@@ -1279,7 +1289,7 @@ DWORD WINAPI Init(LPVOID) {
 #ifndef SLOTMOG_RELEASE
     empty_slots::SetLog(&Log);
 #endif
-    if (!empty_slots::Install({ &FindEmptySlotLooks, &GetCampMode, &HeldTwoHanded, &SelectedWeaponSet, &MakeFixedString, &ItemTemplates })) {
+    if (!empty_slots::Install({ &FindEmptySlotLooks, &GetCampMode, &HeldTwoHanded, &SelectedWeaponSet, &MakeFixedString, &ItemTemplates, &ItemType, &TwoHandedType })) {
         Log("empty slots: hook setup failed");
         MH_RemoveHook(MH_ALL_HOOKS);
         return 0;

@@ -102,13 +102,33 @@ bool IsShieldType(const TypeGuid& type)
     return type.lo == 0x40fc6cebfac6dd3aull && type.hi == 0xd98ac33c6f3991e8ull;
 }
 
-bool IsShield(void* itemTemplate)
+TypeGuid EquipmentType(void* itemTemplate)
 {
     TypeGuid type = Field<TypeGuid>(itemTemplate, TemplateEquipmentType);
     if (!type.lo && !type.hi)
         if (void* root = RootTemplate(itemTemplate))
             type = Field<TypeGuid>(root, TemplateEquipmentType);
-    return IsShieldType(type);
+    return type;
+}
+
+bool IsShield(void* itemTemplate)
+{
+    return IsShieldType(EquipmentType(itemTemplate));
+}
+
+bool TemplateType(void* itemTemplate, uint64_t type[2])
+{
+    TypeGuid t = EquipmentType(itemTemplate);
+    type[0] = t.lo;
+    type[1] = t.hi;
+    return t.lo || t.hi;
+}
+
+// 2H look = no off hand
+bool LookTakesBothHands(void* itemTemplate)
+{
+    uint64_t type[2];
+    return itemTemplate && cb.twoHandedType && TemplateType(itemTemplate, type) && cb.twoHandedType(type);
 }
 
 bool SetWeaponSockets(void* request, void* itemTemplate, uint8_t slot, uint8_t drawn)
@@ -319,6 +339,8 @@ void AddWorldLooks(void* out, void* world, void* input, void* resources, const W
             auto main = static_cast<uint64_t*>(MapValue<uint8_t>(slots, slot - 1));
             if (main && IsValid(*main) && cb.heldTwoHanded(world, *main))
                 continue;
+            if (!HasItem(world, character, slot - 1) && LookTakesBothHands(looks.templates[slot - 1]))
+                continue;
         }
 
         VisualRequest request;
@@ -420,11 +442,84 @@ void SelectSocketsWithShield(const TypeGuid* type, uint8_t drawn, uint8_t offHan
         Game<SetFixedString>(AddressId::AssignFixedString)(bone, &shieldBone);
 }
 
+// Paperdoll stance comes from the real items, so with an empty hand you just stood there with your arms down and the
+// weapon floating. Give it the look's family (WeaponType_OneHanded, +0x1c). Not for the world.
+using PickAnimationSet = void (*)(uint64_t* context, char a, char b, uint32_t* out, int c);
+using ResolveFamilies = void (*)(void* context, uint64_t* main, uint64_t* off, uint32_t* outMain, uint32_t* outOff);
+PickAnimationSet originalPickAnimationSet;
+ResolveFamilies originalResolveFamilies;
+thread_local uint64_t stanceCharacter = NullItem;
+
+void PickPaperdollAnimationSet(uint64_t* context, char a, char b, uint32_t* out, int c)
+{
+    const uint64_t previous = stanceCharacter;
+    stanceCharacter = context ? context[0] : NullItem;
+    originalPickAnimationSet(context, a, b, out, c);
+    stanceCharacter = previous;
+}
+
+// WeaponType_OneHanded of an equipment type
+const uint32_t* FamilyOf(const uint64_t type[2])
+{
+    auto record = Game<uint8_t* (*)(const uint64_t*)>(AddressId::FindEquipmentType)(type);
+    return record ? reinterpret_cast<const uint32_t*>(record + 0x1c) : nullptr;
+}
+
+void ResolveFamiliesWithLooks(void* context, uint64_t* main, uint64_t* off, uint32_t* outMain, uint32_t* outOff)
+{
+    originalResolveFamilies(context, main, off, outMain, outOff);
+    const uint64_t character = stanceCharacter;
+    if (!IsValid(character) || !cb.itemType || !cb.twoHandedType)
+        return;
+    auto global = *Game<uint8_t**>(AddressId::ClientSingleton);
+    void* world = global ? Field<void*>(global, 0x1a8) : nullptr;
+    if (!world)
+        return;
+    Looks looks;
+    if (!cb.findLooks(world, character, looks))
+        return;
+    const int selected = cb.selectedWeaponSet ? cb.selectedWeaponSet(world, character) : -1;
+    if (selected < 0)
+        return;
+    const uint8_t mainSlot = selected == 1 ? 5 : 3, offSlot = mainSlot + 1;
+    const bool mainReal = main && IsValid(*main), offReal = off && IsValid(*off);
+    uint64_t mainType[2]{}, offType[2]{};
+    const bool mainLook = !mainReal && looks.templates[mainSlot] && TemplateType(looks.templates[mainSlot], mainType);
+    bool mainTwoHanded = false;
+    if (mainReal)
+    {
+        uint64_t t[2]{};
+        mainTwoHanded = cb.itemType(world, *main, t) && cb.twoHandedType(t);
+    }
+    else if (mainLook)
+        mainTwoHanded = cb.twoHandedType(mainType);
+    const bool offLook = !offReal && !mainTwoHanded && looks.templates[offSlot] && TemplateType(looks.templates[offSlot], offType);
+    if (!mainLook && !offLook)
+        return;
+    auto assign = [](uint32_t* out, const uint32_t* family)
+    {
+        if (out && family)
+            Game<SetFixedString>(AddressId::AssignFixedString)(out, family);
+    };
+    if (mainLook)
+        assign(outMain, FamilyOf(mainType));
+    // not alone anymore -> one hand
+    else if (mainReal && offLook && cb.itemType(world, *main, mainType))
+        assign(outMain, FamilyOf(mainType));
+    if (offLook)
+        assign(outOff, FamilyOf(offType));
+    DEV_LOG("paperdoll stance: main %s off %s", mainLook ? "look" : (mainReal ? "item" : "-"), offLook ? "look" : (offReal ? "item" : "-"));
+}
+
 bool Install(const Callbacks& callbacks)
 {
     cb = callbacks;
     return MH_CreateHook(Game<void*>(AddressId::SelectWeaponSockets), &SelectSocketsWithShield,
                          reinterpret_cast<void**>(&originalSelectSockets)) == MH_OK &&
+           MH_CreateHook(Game<void*>(AddressId::PaperdollWeaponAnimationSet), &PickPaperdollAnimationSet,
+                         reinterpret_cast<void**>(&originalPickAnimationSet)) == MH_OK &&
+           MH_CreateHook(Game<void*>(AddressId::WeaponAnimationFamilies), &ResolveFamiliesWithLooks,
+                         reinterpret_cast<void**>(&originalResolveFamilies)) == MH_OK &&
            MH_CreateHook(Game<void*>(AddressId::ResolveWorldCharacter), &CaptureWorldCharacter,
                          reinterpret_cast<void**>(&originalWorldCharacter)) == MH_OK &&
            MH_CreateHook(Game<void*>(AddressId::IterateEquipment), &MaskIterator,
@@ -509,6 +604,8 @@ void AddPaperdollLook(void* request, uint8_t slot, void* params)
         uint64_t main = NullItem;
         Game<FindEquipment>(AddressId::FindEquippedItem)(&main, world, &character, slot - 1, false);
         if (IsValid(main) && cb.heldTwoHanded(world, main))
+            return;
+        if (!IsValid(main) && LookTakesBothHands(looks.templates[slot - 1]))
             return;
     }
     if (FillWeaponVisual(request, itemTemplate, slot))

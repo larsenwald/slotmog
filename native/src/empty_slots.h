@@ -21,6 +21,8 @@ struct Callbacks
     uint32_t (*fixedString)(const char* text);                 // a retained FixedString, 0xFFFFFFFF on failure
     void* (*itemTemplates)(uint64_t item, void** real);        // template shown + its
                                                                // own one. nullptr if the slot is hidden
+    bool (*itemType)(void* world, uint64_t item, uint64_t type[2]);
+    bool (*twoHandedType)(const uint64_t type[2]); // a type that always takes both hands
 };
 
 bool Install(const Callbacks& callbacks);
