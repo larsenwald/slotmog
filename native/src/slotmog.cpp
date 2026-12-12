@@ -543,7 +543,8 @@ void SyncSlots(void* world, void* slotMap) {
     if (!world) return;
     if (!g_world) g_world = world;
     if (g_world != world) return;
-    if (g_slots.empty() && g_applied.empty()) return;
+    // don't early out when there are no looks! this also fills g_seen, and a peer builds its party before the
+    // host's list arrives
     SyncLockedSEH(slotMap);
 }
 
