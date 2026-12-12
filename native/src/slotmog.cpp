@@ -1276,6 +1276,27 @@ void __fastcall hk_ReloadProc(uint8_t* system, void** worldRef) {
     for (auto& [h, slots] : pds) RefreshPaperdoll(h, *worldRef, slots);
 }
 
+// don't install too early. on a slow start we hooked while the game was still in its static init and it crashed in
+// the pool allocator. wait for the window (SDL_app)
+bool GameWindowUp() {
+    struct Find { DWORD pid; bool found; } f{ GetCurrentProcessId(), false };
+    EnumWindows([](HWND h, LPARAM lp) -> BOOL {
+        auto& f = *reinterpret_cast<Find*>(lp);
+        DWORD pid = 0;
+        GetWindowThreadProcessId(h, &pid);
+        wchar_t cls[32] = {};
+        if (pid == f.pid && GetClassNameW(h, cls, 32) && !wcscmp(cls, L"SDL_app")) { f.found = true; return FALSE; }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&f));
+    return f.found;
+}
+
+void WaitForGameStartup() {
+    const ULONGLONG start = GetTickCount64();
+    while (!GameWindowUp() && GetTickCount64() - start < 180000) Sleep(100);
+    Log("game started (%.1f s)", (GetTickCount64() - start) / 1000.0);
+}
+
 DWORD WINAPI Init(LPVOID) {
     wchar_t buf[MAX_PATH];
     GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
@@ -1288,6 +1309,7 @@ DWORD WINAPI Init(LPVOID) {
         Log("missing addresses, not starting");
         return 0;
     }
+    WaitForGameStartup();
     if (MH_Initialize() != MH_OK) { Log("MH_Initialize failed"); return 0; }
     struct { AddressId address; void* hk; void** orig; const char* name; } hooks[] = {
         { RVA_SlotMaskCallback, (void*)&hk_SlotMaskCallback, (void**)&o_SlotMaskCallback, "slot mask callback" },
