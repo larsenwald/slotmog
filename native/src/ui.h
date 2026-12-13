@@ -16,7 +16,8 @@ struct Model {
     std::vector<Slot> slots;
     std::vector<Candidate> cands;
 };
-struct Action { enum Kind { Set, Clear, Hide, Show }; uint64_t chr = 0; int slot = -1; Kind kind = Set; std::string guid; std::string name; };
+// Preview/Choose: guid = item uuid, item = handle (0 = look it up)
+struct Action { enum Kind { Set, Clear, Hide, Show, Preview, Choose }; uint64_t chr = 0; int slot = -1; Kind kind = Set; std::string guid; std::string name; uint64_t item = 0; };
 
 extern std::mutex mx;            // guards model, actions, expanded
 extern Model model;
@@ -24,6 +25,8 @@ extern std::vector<Action> actions;
 extern bool expanded;
 struct PickRequest { uint64_t chr = 0; int slot = -1; };
 extern PickRequest pickRequest;
+// see ui.cpp
+bool Fits(int slot, Candidate const& c, bool slotHasItem);
 
 using LogFn = void (*)(const char*, ...);
 bool Install(LogFn log, std::wstring const& dir);   // MinHook first, caller enables

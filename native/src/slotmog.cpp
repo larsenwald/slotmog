@@ -95,6 +95,11 @@ using Guid = std::pair<uint64_t, uint64_t>;             // raw
 using SlotKey = std::pair<uint64_t, int>;               // character handle, slot
 using LookKey = std::pair<Guid, int>;                   // character uuid, slot
 std::map<LookKey, Look> g_slots;
+// hover preview from the picker. beats the assigned look and hidden, never saved or synced
+struct Preview { bool active = false; LookKey key{}; Look look; };
+Preview g_preview;
+bool NoLooks() { return g_slots.empty() && !g_preview.active; }
+bool PreviewAt(LookKey const& key) { return g_preview.active && g_preview.key == key; }
 std::set<LookKey> g_hidden;
 std::atomic<uint32_t> g_rev{ 0 };                       // bump when g_slots or g_hidden change (co-op)
 bool g_netWorldChanged = false;
@@ -286,6 +291,7 @@ uint16_t* g_tidDye = nullptr;   // eoc::item::DyeComponent
 std::unordered_map<uint64_t, std::string> g_names;   // name cache
 
 uint32_t RealTemplateId(uint64_t item);
+void FillCarried(CarriedItem& c);
 
 void CollectInventory(uint64_t holder, std::vector<CarriedItem>& out, int depth) {
     auto owner = reinterpret_cast<uint8_t*>(GetComponentRaw(g_world, holder, TID_InventoryOwner, 0x18));
@@ -300,6 +306,17 @@ void CollectInventory(uint64_t holder, std::vector<CarriedItem>& out, int depth)
         for (uint32_t i = 0; vals && i < n && i < 2048; i++) {
             uint64_t item = *reinterpret_cast<uint64_t*>(vals + 0x10 * i);
             CarriedItem c{ item, -1, -1, 0xFFFFFFFF, {} };
+            FillCarried(c);
+            if (c.slot >= 0) out.push_back(std::move(c));
+            CollectInventory(item, out, depth + 1);
+        }
+    }
+}
+
+void FillCarried(CarriedItem& c) {
+    const uint64_t item = c.item;
+    {
+        {
             if (auto eq = reinterpret_cast<uint8_t*>(GetComponentRaw(g_world, item, TID_Equipable, 0x18))) c.slot = eq[0x10];
             if (auto weapon = static_cast<uint8_t*>(GetComponentRaw(g_world, item, TID_Weapon, 0x50))) {
                 c.weapon = true;
@@ -318,8 +335,6 @@ void CollectInventory(uint64_t holder, std::vector<CarriedItem>& out, int depth)
                 c.dye = { dye[0], dye[1] };
                 c.dyed = true;
             }
-            if (c.slot >= 0) out.push_back(std::move(c));
-            CollectInventory(item, out, depth + 1);
         }
     }
 }
@@ -337,6 +352,7 @@ bool UuidOf(uint64_t chr, Guid& g) { return UuidOf(chr, g, g_world); }
 bool ResolveLookSEH(Look& l);
 
 Look* LookByUuid(LookKey const& key) {
+    if (PreviewAt(key)) return g_preview.look.tmpl ? &g_preview.look : nullptr;
     auto it = g_slots.find(key);
     if (it == g_slots.end()) return nullptr;
     Look& l = it->second;
@@ -349,7 +365,7 @@ Look* LookByUuid(LookKey const& key) {
 
 // resolves the template first time. needs g_mx
 Look* LookAt(SlotKey key) {
-    if (g_slots.empty() || key.second < 0) return nullptr;
+    if (NoLooks() || key.second < 0) return nullptr;
     Guid g;
     if (!UuidOf(key.first, g)) return nullptr;
     return LookByUuid({ g, key.second });
@@ -357,24 +373,29 @@ Look* LookAt(SlotKey key) {
 
 bool FindEmptySlotLooks(void* world, uint64_t chr, empty_slots::Looks& looks) {
     std::lock_guard<std::recursive_mutex> lk(g_mx);
-    if (g_slots.empty()) return false;
+    if (NoLooks()) return false;
     Guid g;
     if (!UuidOf(chr, g, world)) return false;
     bool found = false;
-    for (auto it = g_slots.lower_bound({ g, 0 }); it != g_slots.end() && it->first.first == g; ++it) {
-        int slot = it->first.second;
-        if (slot >= empty_slots::SlotCount || g_hidden.count(it->first)) continue;
-        if (!it->second.resolved) LookByUuid(it->first);
-        const uint32_t id = it->second.id;
-        if (id == UINT32_MAX) continue;
+    auto take = [&](int slot, Look const& l) {
+        const uint32_t id = l.id;
+        if (id == UINT32_MAX) return;
         looks.templates[slot] = FindTemplate(id);
-        looks.dyes[slot] = it->second.dye;
-        looks.dyed[slot] = it->second.dyed;
+        looks.dyes[slot] = l.dye;
+        looks.dyed[slot] = l.dyed;
         found |= looks.templates[slot] != nullptr;
 #ifndef SLOTMOG_RELEASE
         if (looks.templates[slot] && world == g_world) g_seen.try_emplace({ chr, slot }, NullHandle);
 #endif
+    };
+    for (auto it = g_slots.lower_bound({ g, 0 }); it != g_slots.end() && it->first.first == g; ++it) {
+        int slot = it->first.second;
+        if (slot >= empty_slots::SlotCount || g_hidden.count(it->first) || PreviewAt(it->first)) continue;
+        if (!it->second.resolved) LookByUuid(it->first);
+        take(slot, it->second);
     }
+    if (g_preview.active && g_preview.key.first == g && g_preview.key.second < empty_slots::SlotCount)
+        take(g_preview.key.second, g_preview.look);
     return found;
 }
 
@@ -447,11 +468,11 @@ bool HiddenItem(uint64_t item) {
     if (g_hidden.empty() || item == NullHandle) return false;
     SlotKey k = EquippedAt(item);
     Guid g;
-    return k.second >= 0 && UuidOf(k.first, g) && g_hidden.count({ g, k.second });
+    return k.second >= 0 && UuidOf(k.first, g) && g_hidden.count({ g, k.second }) && !PreviewAt({ g, k.second });
 }
 
 Look const* LookForItem(uint64_t item) {
-    if (g_slots.empty() || item == NullHandle) return nullptr;
+    if (NoLooks() || item == NullHandle) return nullptr;
     return LookAt(EquippedAt(item));
 }
 
@@ -615,7 +636,7 @@ void* LookTemplateForLockedSEH(uint64_t item) {
 
 void* LookTemplateForSEH(uint64_t item) {
     std::lock_guard<std::recursive_mutex> lk(g_mx);
-    if (g_slots.empty()) return nullptr;
+    if (NoLooks()) return nullptr;
     return LookTemplateForLockedSEH(item);
 }
 
@@ -684,7 +705,7 @@ bool __fastcall hk_ResolveItemDye(void* ctx, void* a, void* b, uint64_t* item, v
     empty_slots::Dye dye{};
     if (item && g_world && *item != NullHandle) {
         std::lock_guard<std::recursive_mutex> lk(g_mx);
-        if (!g_slots.empty()) dyed = LookDyeLockedSEH(*item, looked, dye);
+        if (!NoLooks()) dyed = LookDyeLockedSEH(*item, looked, dye);
     }
     if (!looked) return o_ResolveItemDye(ctx, a, b, item, fallback, out);
     if (!dyed) return false;   // fallback to template colours
@@ -793,6 +814,116 @@ void SetSlotHidden(uint64_t chr, int slot, bool hide) {
     Log("slot %d of %016llx: %s", slot, chr, hide ? "hidden" : "shown");
     g_reload.insert(chr);
     g_pdSlots[chr].push_back((uint8_t)slot);
+}
+
+// template, + "+<32 hex>" if dyed
+std::string LookIdOf(CarriedItem const& c) {
+    const char* guid = FsString(c.templateId);
+    if (!guid) return {};
+    std::string look = guid;
+    if (c.dyed) {
+        char hex[40];
+        snprintf(hex, sizeof hex, "+%016llx%016llx", (unsigned long long)c.dye.lo, (unsigned long long)c.dye.hi);
+        look += hex;
+    }
+    return look;
+}
+
+std::map<Guid, uint64_t> LiveCharacters();
+bool CollectInventorySEH(uint64_t chr, std::vector<CarriedItem>& items);
+bool MayEdit(uint64_t chr);
+
+// by handle, otherwise by uuid in anyone's inventory we can dress
+bool PickedItem(uint64_t handle, const char* uuid, CarriedItem& out) {
+    if (handle && handle != NullHandle) { out = { handle, -1, -1, 0xFFFFFFFF, {} }; FillCarried(out); return out.slot >= 0; }
+    if (!uuid || strlen(uuid) < 36) return false;
+    const Guid want = TypeGuid(uuid);
+    for (auto& [g, chr] : LiveCharacters()) {
+        if (!MayEdit(chr)) continue;
+        std::vector<CarriedItem> items;
+        CollectInventory(chr, items, 0);
+        for (auto& c : items) { Guid ig; if (UuidOf(c.item, ig) && ig == want) { out = c; return true; } }
+    }
+    return false;
+}
+
+bool PickedItemSEH(uint64_t handle, const char* uuid, CarriedItem& out) {
+    __try { return PickedItem(handle, uuid, out); } __except (EXCEPTION_EXECUTE_HANDLER) { Log("picker: item read exception"); return false; }
+}
+
+bool SlotWorn(uint64_t chr, int slot) {
+    std::vector<CarriedItem> items;
+    CollectInventorySEH(chr, items);
+    for (auto& c : items) if (c.wornIn == slot) return true;
+    return false;
+}
+
+void RefreshSlot(uint64_t chr, int slot) {
+    SyncSlotNowSEH(chr, slot);
+    g_reload.insert(chr);
+    g_pdSlots[chr].push_back((uint8_t)slot);
+}
+
+// no item = stop. game thread, needs g_mx
+void SetPreview(uint64_t chr, int slot, uint64_t itemHandle, std::string const& itemUuid) {
+    if (g_preview.active) {
+        g_preview.active = false;
+        auto live = LiveCharacters();
+        auto old = live.find(g_preview.key.first);
+        RefreshSlot(old != live.end() ? old->second : chr, g_preview.key.second);
+    }
+    if (!itemHandle && itemUuid.empty()) return;
+    Guid g;
+    CarriedItem c;
+    if (!UuidOf(chr, g) || !PickedItemSEH(itemHandle, itemUuid.c_str(), c)) { Log("preview: item %s not found", itemUuid.c_str()); return; }
+    Look l; l.guid = LookIdOf(c); l.name = c.name; l.resolved = true;
+    if (l.guid.empty() || !ResolveLookSEH(l)) { Log("preview: no look for %s", itemUuid.c_str()); return; }
+    g_preview.active = true; g_preview.key = { g, slot }; g_preview.look = l;
+    RefreshSlot(chr, slot);
+}
+
+void ChooseItem(uint64_t chr, int slot, uint64_t itemHandle, std::string const& itemUuid) {
+    SetPreview(chr, slot, 0, {});
+    CarriedItem c;
+    if (!PickedItemSEH(itemHandle, itemUuid.c_str(), c)) { Log("choose: item %s not found", itemUuid.c_str()); return; }
+    std::string look = LookIdOf(c);
+    if (look.empty()) return;
+    SetSlotLook(chr, slot, look, c.dyed ? c.name + " (dyed)" : c.name);
+}
+
+// picker callbacks, UI thread. preview/choose go through the queue. allowed gets asked for every cell so it's cached
+// while the picker is open on one slot
+struct PickCache { uint64_t chr = 0; int slot = -1; bool worn = false; std::map<std::string, bool> items; };
+PickCache g_pickCache;
+
+void PickerPreview(uint64_t chr, int slot, uint64_t item, const char* uuid) {
+    std::lock_guard<std::mutex> lk(ui::mx);
+    ui::Action a; a.chr = chr; a.slot = slot; a.kind = ui::Action::Preview; a.item = item; a.guid = uuid ? uuid : "";
+    ui::actions.push_back(std::move(a));
+}
+
+void PickerChoose(uint64_t chr, int slot, uint64_t item, const char* uuid) {
+    std::lock_guard<std::mutex> lk(ui::mx);
+    ui::Action a; a.chr = chr; a.slot = slot; a.kind = ui::Action::Choose; a.item = item; a.guid = uuid ? uuid : "";
+    ui::actions.push_back(std::move(a));
+}
+
+bool PickerAllowed(uint64_t chr, int slot, uint64_t item, const char* uuid) {
+    std::lock_guard<std::recursive_mutex> lk(g_mx);
+    if (!g_world) return false;
+    if (g_pickCache.chr != chr || g_pickCache.slot != slot) {
+        g_pickCache = {};
+        g_pickCache.chr = chr; g_pickCache.slot = slot; g_pickCache.worn = SlotWorn(chr, slot);
+    }
+    char key[64];
+    snprintf(key, sizeof key, "%016llx", (unsigned long long)item);
+    std::string k = item ? std::string(key) : std::string(uuid ? uuid : "");
+    if (auto it = g_pickCache.items.find(k); it != g_pickCache.items.end()) return it->second;
+    CarriedItem c;
+    bool ok = PickedItemSEH(item, uuid, c) && !LookIdOf(c).empty() &&
+        ui::Fits(slot, { c.slot, {}, c.name, c.weapon, c.weaponFlags }, g_pickCache.worn);
+    g_pickCache.items[k] = ok;
+    return ok;
 }
 
 // by uuid, only ones we've seen this session
@@ -1265,15 +1396,8 @@ void BuildModel(uint64_t chr, ui::Model& m) {   // needs g_mx
     }
     std::unordered_set<std::string> seenLook;   // one per template + dye
     for (auto& c : items) {
-        const char* guid = FsString(c.templateId);
-        if (!guid) continue;
-        std::string look = guid;
-        if (c.dyed) {
-            char hex[40];
-            snprintf(hex, sizeof hex, "+%016llx%016llx", (unsigned long long)c.dye.lo, (unsigned long long)c.dye.hi);
-            look += hex;
-        }
-        if (!seenLook.insert(look).second) continue;
+        std::string look = LookIdOf(c);
+        if (look.empty() || !seenLook.insert(look).second) continue;
         m.cands.push_back({ c.slot, look, c.dyed ? c.name + " (dyed)" : c.name, c.weapon, c.weaponFlags });
     }
 }
@@ -1310,6 +1434,8 @@ void UpdatePanel() {
             case ui::Action::Set: SetSlotLook(a.chr, a.slot, a.guid, a.name); break;
             case ui::Action::Hide: SetSlotHidden(a.chr, a.slot, true); break;
             case ui::Action::Show: SetSlotHidden(a.chr, a.slot, false); break;
+            case ui::Action::Preview: SetPreview(a.chr, a.slot, a.item, a.guid); break;
+            case ui::Action::Choose: ChooseItem(a.chr, a.slot, a.item, a.guid); g_pickCache = {}; break;
             }
         }
         if (open && expanded) BuildModel(chr, m);
@@ -1344,6 +1470,7 @@ void __fastcall hk_ReloadProc(uint8_t* system, void** worldRef) {
             g_world = *worldRef;
             g_netWorldChanged = true;
             g_applied.clear(); g_seen.clear(); g_names.clear();
+            g_preview = {}; g_pickCache = {};
             g_menuTarget = {}; g_emptyMenuTarget = {};
             g_reload.clear(); g_pdSlots.clear();
             std::lock_guard<std::mutex> uiLock(ui::mx);
@@ -1394,6 +1521,8 @@ void __fastcall hk_ReloadProc(uint8_t* system, void** worldRef) {
             else if (c.op == "noesishide") noesis_probe::RequestVisible(false);
 #endif
             else if (c.op == "mem") { Log("mem %016llx (base %p):", c.h, (void*)g_base); MemSEH(c.h, slot > 0 ? slot : 0x24); }
+            else if (c.op == "preview" && slot >= 0) SetPreview(c.h, slot, 0, guid[0] == '-' ? std::string() : std::string(guid));
+            else if (c.op == "choose" && slot >= 0 && guid[0]) ChooseItem(c.h, slot, 0, guid);
             else if (c.op == "hide" && slot >= 0) SetSlotHidden(c.h, slot, true);
             else if (c.op == "show" && slot >= 0) SetSlotHidden(c.h, slot, false);
             else Log("unknown cmd %s", c.op.c_str());
