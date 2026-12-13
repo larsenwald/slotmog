@@ -18,9 +18,10 @@ struct Model {
 };
 struct Action { enum Kind { Set, Clear, Hide, Show }; uint64_t chr = 0; int slot = -1; Kind kind = Set; std::string guid; std::string name; };
 
-extern std::mutex mx;            // guards model, actions, expanded
-extern Model model;
+extern std::mutex mx;
 extern std::vector<Action> actions;
+#ifndef SLOTMOG_RELEASE
+extern Model model;
 extern bool expanded;
 struct PickRequest { uint64_t chr = 0; int slot = -1; };
 extern PickRequest pickRequest;
@@ -28,5 +29,6 @@ extern PickRequest pickRequest;
 using LogFn = void (*)(const char*, ...);
 bool Install(LogFn log, std::wstring const& dir);   // MinHook first, caller enables
 void Shutdown();                                     // hooks off first
+#endif
 
 }

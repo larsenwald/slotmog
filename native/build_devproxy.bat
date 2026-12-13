@@ -12,4 +12,4 @@ cl /nologo /O2 /MT /EHsc /std:c++20 /LD /W3 /DWIN32_LEAN_AND_MEAN /D_CRT_SECURE_
   third_party\minhook\src\buffer.c third_party\minhook\src\hook.c third_party\minhook\src\trampoline.c ^
   third_party\minhook\src\hde\hde64.c ^
   /Fo:out\devproxy\ /Fe:out\devproxy\version.dll /link /NOLOGO user32.lib d3d11.lib dxgi.lib d3dcompiler.lib gdi32.lib dwmapi.lib
-endlocal
+exit /b %errorlevel%

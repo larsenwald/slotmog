@@ -1,4 +1,7 @@
 // imgui panel, hooks Present and WndProc
+#include "ui.h"
+
+#ifndef SLOTMOG_RELEASE
 #include <windows.h>
 #include <d3d11.h>
 #include <dxgi.h>
@@ -8,15 +11,16 @@
 #include "imgui.h"
 #include "backends/imgui_impl_dx11.h"
 #include "backends/imgui_impl_win32.h"
-#include "ui.h"
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
+#endif
 
 namespace ui {
 
 std::mutex mx;
-Model model;
 std::vector<Action> actions;
+#ifndef SLOTMOG_RELEASE
+Model model;
 bool expanded = false;
 PickRequest pickRequest;
 
@@ -206,7 +210,6 @@ void Draw(Model const& m) {
     ImGui::End();
 }
 
-#ifndef SLOTMOG_RELEASE
 // dev: 30 fps cap so my pc isn't screaming
 void DevFrameCap() {
     static HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
@@ -221,7 +224,6 @@ void DevFrameCap() {
     LARGE_INTEGER due; due.QuadPart = -(wait * 10000000 / freq.QuadPart);   // relative, 100ns
     if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(timer, INFINITE);
 }
-#endif
 
 HRESULT STDMETHODCALLTYPE hk_Present(IDXGISwapChain* sc, UINT sync, UINT flags) {
     if (!g_ready && !g_failed) {
@@ -258,9 +260,7 @@ HRESULT STDMETHODCALLTYPE hk_Present(IDXGISwapChain* sc, UINT sync, UINT flags) 
         }
     }
     HRESULT hr = o_Present(sc, sync, flags);
-#ifndef SLOTMOG_RELEASE
     DevFrameCap();
-#endif
     return hr;
 }
 
@@ -303,5 +303,6 @@ void Shutdown() {
     if (g_ctx) { g_ctx->Release(); g_ctx = nullptr; }
     if (g_dev) { g_dev->Release(); g_dev = nullptr; }
 }
+#endif
 
 }

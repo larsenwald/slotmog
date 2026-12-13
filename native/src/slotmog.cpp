@@ -743,7 +743,9 @@ void RestoreLooks(save_looks::Records const& records, bool unloading) {
     g_queue.clear();
     g_menuTarget = {}; g_emptyMenuTarget = {};
     std::lock_guard<std::mutex> uiLock(ui::mx);
+#ifndef SLOTMOG_RELEASE
     ui::pickRequest = {};
+#endif
     ui::actions.clear();
 }
 
@@ -959,6 +961,7 @@ void ReloadCharacterSEH(uint8_t* system, void** worldRef, uint64_t* h) {
     } __except (EXCEPTION_EXECUTE_HANDLER) { Log("reload: exception"); }
 }
 
+#ifndef SLOTMOG_RELEASE
 bool CollectInventorySEH(uint64_t chr, std::vector<CarriedItem>& items) {
     __try { CollectInventory(chr, items, 0); return true; }
     __except (EXCEPTION_EXECUTE_HANDLER) { Log("inventory read: exception"); return false; }
@@ -986,7 +989,6 @@ void CompsSEH(uint64_t h) {
     } __except (EXCEPTION_EXECUTE_HANDLER) { Log("comps: exception"); }
 }
 
-#ifndef SLOTMOG_RELEASE
 // dev commands, %LOCALAPPDATA%\Slotmog\dev_cmd.txt, deleted after reading
 //   slot <char> <slot> <templateGuid>   unslot <char> <slot>   clearall   reload <char>   comps <entity>
 DWORD WINAPI CmdThread(LPVOID) {
@@ -1226,7 +1228,11 @@ void OnMenuAction(int id) {
     std::lock_guard<std::mutex> lk(ui::mx);
     switch (id) {
     case MA_EmptyChange:
-    case MA_Change: ui::pickRequest = { t.chr, t.slot }; break;
+    case MA_Change:
+#ifndef SLOTMOG_RELEASE
+        ui::pickRequest = { t.chr, t.slot };
+#endif
+        break;
     case MA_EmptyRemove:
     case MA_Remove: ui::actions.push_back({ t.chr, t.slot, ui::Action::Clear }); break;
     case MA_EmptyHide:
@@ -1236,6 +1242,7 @@ void OnMenuAction(int id) {
     }
 }
 
+#ifndef SLOTMOG_RELEASE
 std::string CharName(uint64_t chr) {
     auto dn = reinterpret_cast<uint32_t*>(GetComponentRaw(g_world, chr, TID_DisplayName, 0x20));
     return dn ? Translate(dn[0]) : std::string();
@@ -1292,15 +1299,21 @@ bool PanelOpenFor(uint64_t& chr) {
     { std::lock_guard<std::recursive_mutex> lk(g_mx); pd = g_pd; ent = g_pdEntity; chr = g_pdOwner; }
     return pd && PaperdollAliveSEH(pd, ent, g_world) && IsRealCharacterSEH(chr);
 }
+#endif
 
 void UpdatePanel() {
     std::vector<ui::Action> acts;
+#ifndef SLOTMOG_RELEASE
     bool expanded;
     { std::lock_guard<std::mutex> lk(ui::mx); acts.swap(ui::actions); expanded = ui::expanded; }
     uint64_t chr = 0;
     bool open = PanelOpenFor(chr);
     if (open) { std::lock_guard<std::recursive_mutex> lk(g_mx); open = MayEdit(chr); }   // someone else's character
     ui::Model m;
+#else
+    { std::lock_guard<std::mutex> lk(ui::mx); acts.swap(ui::actions); }
+    if (acts.empty()) return;
+#endif
     {
         std::lock_guard<std::recursive_mutex> lk(g_mx);
         for (auto& a : acts) {
@@ -1312,13 +1325,17 @@ void UpdatePanel() {
             case ui::Action::Show: SetSlotHidden(a.chr, a.slot, false); break;
             }
         }
+#ifndef SLOTMOG_RELEASE
         if (open && expanded) BuildModel(chr, m);
         else m.open = open, m.chr = chr;
+#endif
     }
+#ifndef SLOTMOG_RELEASE
     std::lock_guard<std::mutex> lk(ui::mx);
     if (!open || ui::pickRequest.chr != chr) ui::pickRequest = {};
     if (open && expanded) ui::model = std::move(m);
     else { ui::model.open = open; ui::model.chr = chr; }   // closed, skip
+#endif
 }
 
 // if the server resends EquipableComponent we lose the look's type. check a few times a second
@@ -1347,7 +1364,10 @@ void __fastcall hk_ReloadProc(uint8_t* system, void** worldRef) {
             g_menuTarget = {}; g_emptyMenuTarget = {};
             g_reload.clear(); g_pdSlots.clear();
             std::lock_guard<std::mutex> uiLock(ui::mx);
-            ui::pickRequest = {}; ui::actions.clear();
+#ifndef SLOTMOG_RELEASE
+            ui::pickRequest = {};
+#endif
+            ui::actions.clear();
         }
     }
     o_ReloadProc(system, worldRef);
@@ -1481,7 +1501,9 @@ DWORD WINAPI Init(LPVOID) {
     }
     if (!net_sync::Install({ &CaptureLooks, &ApplyHostList, &ApplyPeerOp, &EditableBy, &ApplyEditable, &Log }, g_dir))
         Log("net: co-op sync unavailable");
+#ifndef SLOTMOG_RELEASE
     ui::Install(&Log, g_dir);
+#endif
 #if defined(SLOTMOG_NOESIS_PROBE) && !defined(SLOTMOG_RELEASE)
     noesis_probe::Install(&Log);
 #endif
