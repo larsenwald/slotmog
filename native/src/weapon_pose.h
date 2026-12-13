@@ -21,4 +21,16 @@ inline uint32_t SelectBone(Type const& t, bool drawn, bool offHand, bool oneHand
     return drawn ? t.mainDrawn : t.mainStowed;
 }
 
+struct Hands { uint32_t main = NoString, off = NoString; };
+
+// main/off = what's shown there, null if empty
+inline Hands Decide(Type const* main, Type const* off, bool drawn) {
+    Hands h;
+    if (main) h.main = SelectBone(*main, drawn, false, off != nullptr);
+    if (off) h.off = SelectBone(*off, drawn, main != nullptr, false);
+    if (off && off->shield && !drawn) h.off = off->offStowed;
+    if (main && off && main->twoHanded && drawn) h.off = off->offStowed;   // no room
+    return h;
+}
+
 }
