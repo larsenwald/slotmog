@@ -24,6 +24,7 @@
 #include "empty_slots.h"
 #include "save_looks.h"
 #include "net_sync.h"
+#include "picker.h"
 #include "ui.h"
 #if defined(SLOTMOG_NOESIS_PROBE) && !defined(SLOTMOG_RELEASE)
 #include "noesis_probe.h"
@@ -101,6 +102,7 @@ bool g_netWorldChanged = false;
 std::unordered_map<std::string, uint32_t> g_templateIds; // one FixedString per guid, kept
 struct MenuTarget { uint64_t chr = 0; int slot = -1; };
 MenuTarget g_menuTarget, g_emptyMenuTarget;
+bool g_pickerInstalled;
 // EquipmentTypeID decides where the weapon hangs and the animation set. client only
 struct Applied { SlotKey key; uint32_t origId; uint32_t lookId; Guid origType{}; Guid lookType{}; };
 std::unordered_map<uint64_t, Applied> g_applied;        // items we touched
@@ -333,6 +335,38 @@ bool UuidOf(uint64_t chr, Guid& g, void* world) {
 }
 
 bool UuidOf(uint64_t chr, Guid& g) { return UuidOf(chr, g, g_world); }
+
+bool PickerCharacterUuid(uint64_t chr, char (&text)[37]) {
+    std::lock_guard<std::recursive_mutex> lock(g_mx);
+    Guid guid;
+    if (!UuidOf(chr, guid)) return false;
+    // yes the byte order is weird, this is how bg3 prints them
+    std::snprintf(text, sizeof text, "%08x-%04x-%04x-%04x-%04x%04x%04x",
+        static_cast<unsigned>(guid.first & 0xffffffffu),
+        static_cast<unsigned>((guid.first >> 32) & 0xffffu),
+        static_cast<unsigned>(guid.first >> 48),
+        static_cast<unsigned>(guid.second & 0xffffu),
+        static_cast<unsigned>((guid.second >> 16) & 0xffffu),
+        static_cast<unsigned>((guid.second >> 32) & 0xffffu),
+        static_cast<unsigned>(guid.second >> 48));
+    return true;
+}
+
+// picker callbacks, stubs for now
+void PickerPreview(uint64_t chr, int slot, const char* itemUuid) {
+    Log("picker: preview %016llx slot %d item %s", chr, slot, itemUuid ? itemUuid : "(clear)");
+}
+void PickerChoose(uint64_t chr, int slot, const char* itemUuid) {
+    Log("picker: choose %016llx slot %d item %s", chr, slot, itemUuid);
+}
+bool PickerAllowed(uint64_t chr, int slot, const char* itemUuid) {
+    Log("picker: allowed %016llx slot %d item %s", chr, slot, itemUuid);
+    return true;
+}
+bool PickerHasLook(uint64_t chr, int slot) {
+    Log("picker: has look %016llx slot %d", chr, slot);
+    return false;
+}
 
 bool ResolveLookSEH(Look& l);
 
@@ -1086,6 +1120,14 @@ bool AddRowSEH(void* coll, uint8_t* src, int id, const char* text) {
 
 bool IsPanelSlot(int slot);
 
+bool CanChangeAppearance() {
+#ifdef SLOTMOG_RELEASE
+    return g_pickerInstalled;
+#else
+    return true;
+#endif
+}
+
 void AppendSlotRows(MenuBuild const& mb) {
     SlotKey at; bool hasLook = false, hidden = false;
     {
@@ -1098,7 +1140,7 @@ void AppendSlotRows(MenuBuild const& mb) {
     }
     uint8_t src[0x80];
     memcpy(src, mb.src, sizeof src);
-    AddRowSEH(mb.coll, src, MA_Change, "Change Appearance");
+    if (CanChangeAppearance()) AddRowSEH(mb.coll, src, MA_Change, "Change Appearance");
     if (hasLook) AddRowSEH(mb.coll, src, MA_Remove, "Remove Appearance");
     if (at.second != 0 && at.second != 16) AddRowSEH(mb.coll, src, hidden ? MA_Show : MA_Hide, hidden ? "Show" : "Hide");
 }
@@ -1149,6 +1191,8 @@ bool OpenEmptySlotMenuImpl(uint8_t* behavior, void* sender, uint8_t* args) {
         hasLook = g_slots.count({ guid, slot }) != 0;
         hidden = g_hidden.count({ guid, slot }) != 0;
     }
+    const bool canToggle = (hasLook || hidden) && slot != 0 && slot != 16;
+    if (!CanChangeAppearance() && !hasLook && !canToggle) return false;
 
     auto player = static_cast<uint8_t**>(BehaviorProperty(behavior, AddressId::ContextMenuPlayerProperty)); // Player
     void* popupType = *At<void**>(AddressId::ContextMenuType);                                   // ls.ContextMenu
@@ -1167,11 +1211,11 @@ bool OpenEmptySlotMenuImpl(uint8_t* behavior, void* sender, uint8_t* args) {
     *reinterpret_cast<uint64_t*>(src + 0x18) = NullHandle;
     src[0x7a] = 1;
     At<void (*)(void*)>(AddressId::ClearTargetActions)(collection);
-    if (!AddRowSEH(collection, src, MA_EmptyChange, "Change Appearance")) EMPTY_FAIL(10);
+    if (CanChangeAppearance() && !AddRowSEH(collection, src, MA_EmptyChange, "Change Appearance")) EMPTY_FAIL(10);
     if (hasLook) AddRowSEH(collection, src, MA_EmptyRemove, "Remove Appearance");
     // no point hiding nothing. Show always has to be there though, you can end up hidden with no look if you
     // hide an item and then take it off
-    if ((hasLook || hidden) && slot != 0 && slot != 16)
+    if (canToggle)
         AddRowSEH(collection, src, hidden ? MA_EmptyShow : MA_EmptyHide, hidden ? "Show" : "Hide");
     {
         std::lock_guard<std::recursive_mutex> lk(g_mx);
@@ -1217,6 +1261,19 @@ void* __fastcall hk_ActionSelected(void* self, void* out, uint64_t* evt) {
 const int kPanelSlots[] = { 0, 2, 1, 10, 9, 17, 18, 3, 4, 5, 6 };
 bool IsPanelSlot(int slot) { for (int s : kPanelSlots) if (s == slot) return true; return false; }
 
+void RequestPicker(MenuTarget target) {
+    if (g_pickerInstalled) {
+        char uuid[37];
+        if (PickerCharacterUuid(target.chr, uuid)) picker::Open(target.chr, uuid, target.slot);
+        else Log("picker: no UUID for character %016llx", target.chr);
+        return;
+    }
+#ifndef SLOTMOG_RELEASE
+    std::lock_guard<std::mutex> lock(ui::mx);
+    ui::pickRequest = { target.chr, target.slot };
+#endif
+}
+
 // runs next frame on the game thread
 void OnMenuAction(int id) {
     MenuTarget t;
@@ -1226,14 +1283,12 @@ void OnMenuAction(int id) {
     }
     if (t.slot < 0) return;
     Log("menu: action %d on slot %d of %016llx", id, t.slot, t.chr);
+    if (id == MA_EmptyChange || id == MA_Change) {
+        RequestPicker(t);
+        return;
+    }
     std::lock_guard<std::mutex> lk(ui::mx);
     switch (id) {
-    case MA_EmptyChange:
-    case MA_Change:
-#ifndef SLOTMOG_RELEASE
-        ui::pickRequest = { t.chr, t.slot };
-#endif
-        break;
     case MA_EmptyRemove:
     case MA_Remove: ui::actions.push_back({ t.chr, t.slot, ui::Action::Clear }); break;
     case MA_EmptyHide:
@@ -1502,6 +1557,7 @@ DWORD WINAPI Init(LPVOID) {
     }
     if (!net_sync::Install({ &CaptureLooks, &ApplyHostList, &ApplyPeerOp, &EditableBy, &ApplyEditable, &Log }, g_dir))
         Log("net: co-op sync unavailable");
+    g_pickerInstalled = picker::Install({ &PickerPreview, &PickerChoose, &PickerAllowed, &PickerHasLook });
 #ifndef SLOTMOG_RELEASE
     ui::Install(&Log, g_dir);
 #endif
