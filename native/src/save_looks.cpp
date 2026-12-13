@@ -79,10 +79,12 @@ void WriteLooks(fs::path const& lsv, Records const& looks) {
     g_log("per-save: wrote %zu records for %ls", looks.size(), lsv.filename().c_str());
 }
 
-bool IsGuid(std::string const& s) {
-    if (s.size() != 36) return false;
+// template guid, maybe "+" and a dye (32 hex)
+bool IsLook(std::string const& s) {
+    if (s.size() != 36 && s.size() != 36 + 1 + 32) return false;
     for (size_t i = 0; i < s.size(); i++) {
         if (i == 8 || i == 13 || i == 18 || i == 23) { if (s[i] != '-') return false; }
+        else if (i == 36) { if (s[i] != '+') return false; }
         else if (!isxdigit((unsigned char)s[i])) return false;
     }
     return true;
@@ -105,7 +107,7 @@ Records ReadLooks(fs::path const& lsv) {
         Record r{};
         std::istringstream row(line);
         row >> std::hex >> r.uuid[0] >> r.uuid[1] >> std::dec >> r.slot >> r.hidden >> std::quoted(r.templateId) >> std::quoted(r.name);
-        if (!row || !(row >> std::ws).eof() || r.slot < 0 || r.slot >= 19 || (r.hidden ? !r.templateId.empty() : !IsGuid(r.templateId))) return {};
+        if (!row || !(row >> std::ws).eof() || r.slot < 0 || r.slot >= 19 || (r.hidden ? !r.templateId.empty() : !IsLook(r.templateId))) return {};
         looks.push_back(std::move(r));
     }
     return looks;

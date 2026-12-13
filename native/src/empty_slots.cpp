@@ -50,7 +50,12 @@ struct WorldContext
 {
     void* characterTemplate = nullptr;
     uint8_t bodyFlags = 0;
+    void* world = nullptr;
+    void* input = nullptr;
+    bool helmetBuilt = false;
+    VisualRequest helmet; // slot 0, built in the head step
 };
+void BuildEmptyHelmet(WorldContext& context, void* callbacks, void* scratch);
 thread_local WorldContext* worldContext;
 
 void CaptureWorldCharacter(void* input, void* resources, void* callbacks, void** characterTemplate,
@@ -61,6 +66,7 @@ void CaptureWorldCharacter(void* input, void* resources, void* callbacks, void**
     {
         worldContext->characterTemplate = *characterTemplate;
         worldContext->bodyFlags = Field<uint8_t>(input, 0x6c);
+        BuildEmptyHelmet(*worldContext, callbacks, scratch);
     }
 }
 
@@ -148,7 +154,11 @@ bool SetWeaponSockets(void* request, void* itemTemplate, uint8_t slot, uint8_t d
     return Field<uint32_t>(request, 0x10) != 0xFFFFFFFF;
 }
 
-bool FillVisuals(void* request, void* itemTemplate, const void* body, uint8_t slot)
+thread_local bool dyeActive = false;
+thread_local Dye dyeValue{};
+thread_local bool dyeSet = false; // dyeActive = we answer, dyeSet = with dyeValue (otherwise no dye)
+
+bool FillVisuals(void* request, void* itemTemplate, const void* body, uint8_t slot, const Dye* dye = nullptr)
 {
     void* root = RootTemplate(itemTemplate);
     if (!root)
@@ -163,7 +173,17 @@ bool FillVisuals(void* request, void* itemTemplate, const void* body, uint8_t sl
     if (Game<bool (*)(void*, const void*)>(AddressId::HasEquipmentVisualFlag)(equipment, body))
         Field<uint32_t>(request, 0x1c) |= 0x20;
     Field<uint32_t>(request, 0x1c) |= Game<SlotFlags>(AddressId::EquipmentSlotFlags)(1, slot);
-    if (void* colors = Field<void*>(equipment, 0x330))
+    if (dye)
+    { // stock colour step but it reads the look's dye
+        struct
+        {
+            uint64_t unused[2];
+            uint64_t item;
+        } ref{{}, NullItem};
+        DyeScope scope(dye);
+        Game<void (*)(void*, void*, void*)>(AddressId::ApplyItemColors)(request, &ref, equipment);
+    }
+    else if (void* colors = Field<void*>(equipment, 0x330))
     {
         Game<ApplyColors>(AddressId::ApplyTemplateColors)(colors, &Field<uint64_t>(request, 0x38));
         if (Field<int>(request, 0x44))
@@ -199,6 +219,20 @@ void* MapValue(void* map, uint8_t slot);
 // Slot map only has the active set's weapons (3/4 melee or 5/6 ranged). Follow that for empty slots too.
 // If neither set is in there, an equipped weapon that's missing means its set is the inactive one.
 // Nothing equipped at all -> melee
+bool IsShield(void* itemTemplate);
+
+// put away shields are missing from the map too so a shield on its own tells us nothing
+bool RealShieldIn(void* world, uint64_t character, uint8_t slot)
+{
+    uint64_t item = NullItem;
+    Game<FindEquipment>(AddressId::FindEquippedItem)(&item, world, &character, slot, false);
+    void* real = nullptr;
+    if (!IsValid(item) || !cb.itemTemplates)
+        return false;
+    cb.itemTemplates(item, &real);
+    return real && IsShield(real);
+}
+
 bool RangedSetActive(void* world, uint64_t character, void* slots)
 {
     auto in = [&](uint8_t s)
@@ -207,7 +241,7 @@ bool RangedSetActive(void* world, uint64_t character, void* slots)
         return true;
     if (in(3) || in(4))
         return false;
-    return HasItem(world, character, 3) || HasItem(world, character, 4);
+    return HasItem(world, character, 3) || (HasItem(world, character, 4) && !RealShieldIn(world, character, 4));
 }
 
 template <class Key>
@@ -269,12 +303,42 @@ void SubmitWorldRequest(void* out, void* input, void* resources, uint64_t charac
         visualFlags |= 0x10;
     if (slots && (Field<uint8_t>(slots, 0x40) & 1))
         visualFlags |= 8;
-    // Switching weapon sets is an update, not a full rebuild, and updates skip a request with no item if the old entry
-    // was empty. Mark it like a full rebuild does.
-    if (IsWeaponSlot(slot))
-        visualFlags |= 8;
+    // Switching weapon sets or camp clothes is an update, not a full rebuild, and updates skip a request with no
+    // item if the old entry was empty. Which ours always is after a hide. Mark it like a full rebuild does.
+    visualFlags |= 8;
     Field<uint8_t>(&request, 0x54) = slot;
     PutWorldRequest(out, slot, request);
+}
+
+// helmets need the head step (callbacks +0x28), otherwise the hair sticks out. head data only exists inside the builder
+void BuildEmptyHelmet(WorldContext& context, void* callbacks, void* scratch)
+{
+    if (!context.world || !context.input || !callbacks || !scratch)
+        return;
+    auto owner = Field<uint64_t*>(context.input, 0x70);
+    uint64_t character = owner ? *owner : Field<uint64_t>(context.input, 0x80);
+    if (!IsValid(character) || HasItem(context.world, character, 0))
+        return;
+    Looks looks;
+    if (!cb.findLooks(context.world, character, looks) || !looks.templates[0])
+        return;
+    void* root = RootTemplate(looks.templates[0]);
+    void* equipment = root ? Field<void*>(root, 0x428) : nullptr;
+    void* head = Field<void*>(callbacks, 0x28);
+    if (!equipment || !head || !context.characterTemplate)
+        return;
+    void* body = &Field<uint64_t>(context.characterTemplate, 0x2d0);
+    if (!FillVisuals(&context.helmet, looks.templates[0], body, 0, looks.dyed[0] ? &looks.dyes[0] : nullptr))
+        return;
+    auto vtable = *static_cast<void***>(head);
+    const uint8_t mode = reinterpret_cast<uint8_t (*)(void*, void*)>(vtable[3])(head, scratch);
+    if (mode)
+    {
+        Field<uint8_t>(&context.helmet, 0x52) = mode;
+        reinterpret_cast<void (*)(void*, void*, void*, uint8_t, void*, void*)>(vtable[2])(head, &context.helmet, scratch, mode, body, equipment);
+    }
+    context.helmetBuilt = true;
+    DEV_LOG("empty helmet look: head step %u", mode);
 }
 
 void AddWorldLooks(void* out, void* world, void* input, void* resources, const WorldContext& context)
@@ -334,20 +398,19 @@ void AddWorldLooks(void* out, void* world, void* input, void* resources, const W
             continue;
         if (IsWeaponSlot(slot) && (slot >= 5) != ranged)
             continue;
-        if (slot == 4 || slot == 6)
-        { // 2H, no off hand
-            auto main = static_cast<uint64_t*>(MapValue<uint8_t>(slots, slot - 1));
-            if (main && IsValid(*main) && cb.heldTwoHanded(world, *main))
-                continue;
-            if (!HasItem(world, character, slot - 1) && LookTakesBothHands(looks.templates[slot - 1]))
-                continue;
-        }
+        // off hand looks on empty slots stay put away, even next to a 2H
 
+        if (slot == 0 && context.helmetBuilt)
+        {
+            submit(const_cast<WorldContext&>(context).helmet, slot);
+            continue;
+        }
         VisualRequest request;
         Game<InitRequest>(AddressId::InitVisualRequest)(&request);
         const bool built = IsWeaponSlot(slot)
                                ? FillWeaponVisual(&request, itemTemplate, slot) && SetWeaponSockets(&request, itemTemplate, slot, 0)
-                               : FillVisuals(&request, itemTemplate, &Field<uint64_t>(context.characterTemplate, 0x2d0), slot);
+                               : FillVisuals(&request, itemTemplate, &Field<uint64_t>(context.characterTemplate, 0x2d0), slot,
+                                             looks.dyed[slot] ? &looks.dyes[slot] : nullptr);
         if (built)
             submit(request, slot);
         else if (IsWeaponSlot(slot))
@@ -657,13 +720,43 @@ void* BuildWorld(void* out, void** world, void* input, void* resources, void* fa
                  void* (*original)(void*, void*, void*, void*, void*, void*))
 {
     WorldContext context;
+    context.world = *world;
+    context.input = input;
+    Game<InitRequest>(AddressId::InitVisualRequest)(&context.helmet);
     auto previous = worldContext;
     worldContext = &context;
     original(out, world, input, resources, fallback, callbacks);
     worldContext = previous;
     AddWorldLooks(out, *world, input, resources, context);
     AddSheathedShield(out, *world, input, resources, context);
+    Game<void (*)(void*)>(AddressId::DestroyVisualRequest)(&context.helmet);
     return out;
+}
+
+// Paperdoll head step for helmets (mode at params +0x21). Without this, hats that keep hair lose it here.
+void PaperdollHeadStep(void* request, void* world, uint64_t character, void* itemTemplate, void* params)
+{
+    const uint8_t mode = Field<uint8_t>(params, 0x21);
+    void* root = RootTemplate(itemTemplate);
+    void* equipment = root ? Field<void*>(root, 0x428) : nullptr;
+    if (!mode || !equipment)
+        return;
+    struct
+    {
+        void* data;
+        uint8_t owned;
+        uint8_t pad[7];
+    } held{};
+    void* data = nullptr;
+    if (void* source = Game<void* (*)(void*, uint64_t)>(AddressId::PaperdollHeadSource)(world, character))
+        data = *Game<void** (*)(void*, void*)>(AddressId::PaperdollHeadData)(source, &held);
+    Game<void (*)(void*, void*, uint8_t, void*, void*)>(AddressId::ApplyHeadVisuals)(request, data, mode, &Field<uint64_t>(params, 0x10), equipment);
+    if (held.owned && held.data)
+    {
+        Game<void (*)(void*)>(AddressId::DestroyHeadData)(held.data);
+        Game<void (*)(void*, void*)>(AddressId::GameFree)(Game<void* (*)()>(AddressId::GameAllocator)(), held.data);
+    }
+    DEV_LOG("empty helmet look (paperdoll): head step %u", mode);
 }
 
 void AddPaperdollLook(void* request, uint8_t slot, void* params)
@@ -688,24 +781,24 @@ void AddPaperdollLook(void* request, uint8_t slot, void* params)
         return;
     if (!IsWeaponSlot(slot))
     {
-        FillVisuals(request, itemTemplate, &Field<uint64_t>(params, 0x10), slot);
+        if (FillVisuals(request, itemTemplate, &Field<uint64_t>(params, 0x10), slot, looks.dyed[slot] ? &looks.dyes[slot] : nullptr) &&
+            slot == 0)
+            PaperdollHeadStep(request, world, character, itemTemplate, params);
         return;
     }
     // paperdoll only shows the selected set
     const int selected = cb.selectedWeaponSet ? cb.selectedWeaponSet(world, character) : -1;
     if (selected < 0 || (slot >= 5) != (selected == 1))
         return;
-    if (slot == 4 || slot == 6)
-    {
-        uint64_t main = NullItem;
-        Game<FindEquipment>(AddressId::FindEquippedItem)(&main, world, &character, slot - 1, false);
-        if (IsValid(main) && cb.heldTwoHanded(world, main))
-            return;
-        if (!IsValid(main) && LookTakesBothHands(looks.templates[slot - 1]))
-            return;
-    }
     // can't hold a 2H look next to a real off hand item, keep it put away
     uint8_t drawn = (flags >> 3) & 1;
+    if (slot == 4 || slot == 6)
+    { // 2H in the main hand, keep the off hand look put away
+        uint64_t main = NullItem;
+        Game<FindEquipment>(AddressId::FindEquippedItem)(&main, world, &character, slot - 1, false);
+        if (IsValid(main) ? cb.heldTwoHanded(world, main) : LookTakesBothHands(looks.templates[slot - 1]))
+            drawn = 0;
+    }
     if ((slot == 3 || slot == 5) && LookTakesBothHands(itemTemplate) && HasItem(world, character, slot + 1))
         drawn = 0;
     // always on the back
@@ -713,6 +806,38 @@ void AddPaperdollLook(void* request, uint8_t slot, void* params)
         drawn = 0;
     if (FillWeaponVisual(request, itemTemplate, slot))
         SetWeaponSockets(request, itemTemplate, slot, drawn);
+}
+
+DyeScope::DyeScope(const Dye* dye) : previousActive(dyeActive), previousSet(dyeSet), previous(dyeValue)
+{
+    dyeActive = true;
+    dyeSet = dye != nullptr;
+    if (dye)
+        dyeValue = *dye;
+}
+DyeScope::~DyeScope()
+{
+    dyeActive = previousActive;
+    dyeSet = previousSet;
+    dyeValue = previous;
+}
+
+namespace
+{
+using GetDye = void* (*)(void* world, uint64_t item);
+GetDye originalGetDye;
+void* GetDyeWithLooks(void* world, uint64_t item)
+{
+    if (dyeActive)
+        return dyeSet ? &dyeValue : nullptr;
+    return originalGetDye(world, item);
+}
+}
+
+bool InstallDyes()
+{
+    return MH_CreateHook(Game<void*>(AddressId::GetItemDyeComponent), &GetDyeWithLooks,
+                         reinterpret_cast<void**>(&originalGetDye)) == MH_OK;
 }
 
 }

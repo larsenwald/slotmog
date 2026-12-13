@@ -7,9 +7,15 @@ namespace empty_slots
 
 inline constexpr uint64_t NullItem = 0xffc0000000000000ull;
 inline constexpr uint8_t SlotCount = 19;
+struct Dye
+{
+    uint64_t lo, hi;
+}; // dye colour preset
 struct Looks
 {
     void* templates[SlotCount]{};
+    Dye dyes[SlotCount]{};
+    bool dyed[SlotCount]{};
 };
 using FindLooks = bool (*)(void* world, uint64_t character, Looks& looks);
 struct Callbacks
@@ -32,5 +38,16 @@ void SetLog(void (*log)(const char*, ...));
 void* BuildWorld(void* out, void** world, void* input, void* resources, void* fallback, void* callbacks,
                  void* (*original)(void*, void*, void*, void*, void*, void*));
 void AddPaperdollLook(void* request, uint8_t slot, void* params);
+
+// Dyes. Colours come from the item's Dye component (ResolveItemDye). A look should show the dye of the item
+// it came from, not whoever is wearing it, so that read is answered by us while a look is being built.
+bool InstallDyes();
+struct DyeScope
+{ // nullptr = no dye
+    explicit DyeScope(const Dye* dye);
+    ~DyeScope();
+    bool previousActive, previousSet;
+    Dye previous;
+};
 
 }

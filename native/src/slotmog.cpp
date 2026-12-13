@@ -87,8 +87,10 @@ volatile bool g_quit = false;
 HANDLE g_cmdThread = nullptr;
 
 // keyed by character uuid since that survives save/load. handles don't, drop them when the world changes
-// guid = template guid
-struct Look { std::string guid; std::string name; uint32_t id = 0xFFFFFFFF; void* tmpl = nullptr; bool resolved = false; };
+// guid = template guid, + "+<32 hex>" if the item was dyed
+struct Look { std::string guid; std::string name; uint32_t id = 0xFFFFFFFF; void* tmpl = nullptr; bool resolved = false;
+              empty_slots::Dye dye{}; bool dyed = false; };
+std::string TemplatePart(std::string const& look) { return look.substr(0, look.find('+')); }
 using Guid = std::pair<uint64_t, uint64_t>;             // raw
 using SlotKey = std::pair<uint64_t, int>;               // character handle, slot
 using LookKey = std::pair<Guid, int>;                   // character uuid, slot
@@ -277,7 +279,10 @@ struct CarriedItem {
     std::string name;
     bool weapon = false;
     uint32_t weaponFlags = 0;
+    empty_slots::Dye dye{};
+    bool dyed = false;
 };
+uint16_t* g_tidDye = nullptr;   // eoc::item::DyeComponent
 std::unordered_map<uint64_t, std::string> g_names;   // name cache
 
 uint32_t RealTemplateId(uint64_t item);
@@ -309,6 +314,10 @@ void CollectInventory(uint64_t holder, std::vector<CarriedItem>& out, int depth)
                 g_names[item] = c.name;
             }
             c.templateId = RealTemplateId(item);
+            if (auto dye = static_cast<uint64_t*>(GetComponentByTid(g_world, item, g_tidDye, 0x10)); dye && (dye[0] || dye[1])) {
+                c.dye = { dye[0], dye[1] };
+                c.dyed = true;
+            }
             if (c.slot >= 0) out.push_back(std::move(c));
             CollectInventory(item, out, depth + 1);
         }
@@ -359,6 +368,8 @@ bool FindEmptySlotLooks(void* world, uint64_t chr, empty_slots::Looks& looks) {
         const uint32_t id = it->second.id;
         if (id == UINT32_MAX) continue;
         looks.templates[slot] = FindTemplate(id);
+        looks.dyes[slot] = it->second.dye;
+        looks.dyed[slot] = it->second.dyed;
         found |= looks.templates[slot] != nullptr;
 #ifndef SLOTMOG_RELEASE
         if (looks.templates[slot] && world == g_world) g_seen.try_emplace({ chr, slot }, NullHandle);
@@ -657,16 +668,43 @@ void* __fastcall hk_EquipVisualBuild(void* out, uint8_t slot, uint64_t* ref, voi
     return o_EquipVisualBuild(out, slot, ref, params, flag);
 }
 
-bool ResolveLookSEH(Look& l) {
+// look's dye or the look template's colours, never the item's own dye
+using ResolveItemDye_t = bool(__fastcall*)(void*, void*, void*, uint64_t*, void*, void*);
+ResolveItemDye_t o_ResolveItemDye = nullptr;
+bool LookDyeLockedSEH(uint64_t item, bool& looked, empty_slots::Dye& dye) {
     __try {
-        auto found = g_templateIds.find(l.guid);
-        l.id = found == g_templateIds.end() ? MakeFixedString(l.guid.c_str()) : found->second;
-        if (l.id == 0xFFFFFFFF) return false;
-        if (found == g_templateIds.end()) g_templateIds.emplace(l.guid, l.id);
-        l.tmpl = FindTemplate(l.id);
-        if (!l.tmpl) return false;
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+        Look const* look = LookForItem(item);
+        looked = look && look->tmpl;
+        if (looked && look->dyed) { dye = look->dye; return true; }
+        return false;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { looked = false; return false; }
+}
+bool __fastcall hk_ResolveItemDye(void* ctx, void* a, void* b, uint64_t* item, void* fallback, void* out) {
+    bool looked = false, dyed = false;
+    empty_slots::Dye dye{};
+    if (item && g_world && *item != NullHandle) {
+        std::lock_guard<std::recursive_mutex> lk(g_mx);
+        if (!g_slots.empty()) dyed = LookDyeLockedSEH(*item, looked, dye);
+    }
+    if (!looked) return o_ResolveItemDye(ctx, a, b, item, fallback, out);
+    if (!dyed) return false;   // fallback to template colours
+    empty_slots::DyeScope scope(&dye);
+    return o_ResolveItemDye(ctx, a, b, item, fallback, out);
+}
+
+bool FindLookTemplateSEH(Look& l) {
+    __try { l.tmpl = FindTemplate(l.id); return l.tmpl != nullptr; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+bool ResolveLookSEH(Look& l) {
+    const std::string tmpl = TemplatePart(l.guid);
+    unsigned long long lo = 0, hi = 0;
+    l.dyed = tmpl.size() < l.guid.size() && sscanf(l.guid.c_str() + tmpl.size() + 1, "%16llx%16llx", &lo, &hi) == 2 && (lo || hi);
+    l.dye = { lo, hi };
+    auto found = g_templateIds.find(tmpl);
+    l.id = found == g_templateIds.end() ? MakeFixedString(tmpl.c_str()) : found->second;
+    if (l.id == 0xFFFFFFFF) return false;
+    if (found == g_templateIds.end()) g_templateIds.emplace(tmpl, l.id);
+    return FindLookTemplateSEH(l);
 }
 
 save_looks::Records CaptureLooks() {
@@ -1219,17 +1257,24 @@ void BuildModel(uint64_t chr, ui::Model& m) {   // needs g_mx
             if (it != g_slots.end()) {
                 s.hasLook = true; s.look = it->second.name;
                 if (s.look.empty())   // no name, borrow one from a matching item
-                    for (auto& c : items) { auto t = FsString(c.templateId); if (t && it->second.guid == t) { s.look = c.name; break; } }
+                    for (auto& c : items) { auto t = FsString(c.templateId); if (t && TemplatePart(it->second.guid) == t) { s.look = c.name; break; } }
                 if (s.look.empty()) s.look = "Custom look";
             }
         }
         m.slots.push_back(std::move(s));
     }
-    std::unordered_set<uint32_t> seenTmpl;
+    std::unordered_set<std::string> seenLook;   // one per template + dye
     for (auto& c : items) {
         const char* guid = FsString(c.templateId);
-        if (!guid || !seenTmpl.insert(c.templateId).second) continue;
-        m.cands.push_back({ c.slot, guid, c.name, c.weapon, c.weaponFlags });
+        if (!guid) continue;
+        std::string look = guid;
+        if (c.dyed) {
+            char hex[40];
+            snprintf(hex, sizeof hex, "+%016llx%016llx", (unsigned long long)c.dye.lo, (unsigned long long)c.dye.hi);
+            look += hex;
+        }
+        if (!seenLook.insert(look).second) continue;
+        m.cands.push_back({ c.slot, look, c.dyed ? c.name + " (dyed)" : c.name, c.weapon, c.weaponFlags });
     }
 }
 
@@ -1398,6 +1443,8 @@ DWORD WINAPI Init(LPVOID) {
     g_tidReservedFor = reinterpret_cast<uint16_t*>(game_addresses::ComponentTypeId("eoc::user::ReservedForComponent", &Log));
     if (g_tidReservedFor) Log("party ownership: found (%p)", (void*)((uintptr_t)g_tidReservedFor - g_base));
     else Log("party ownership: not found!! anyone can edit anyone");
+    g_tidDye = reinterpret_cast<uint16_t*>(game_addresses::ComponentTypeId("eoc::item::DyeComponent", &Log));
+    Log("dyes: %s", g_tidDye ? "found" : "not found");
     WaitForGameStartup();
     if (MH_Initialize() != MH_OK) { Log("MH_Initialize failed"); return 0; }
     struct { AddressId address; void* hk; void** orig; const char* name; } hooks[] = {
@@ -1412,6 +1459,7 @@ DWORD WINAPI Init(LPVOID) {
         { RVA_ActionSelected, (void*)&hk_ActionSelected, (void**)&o_ActionSelected, "menu action selected" },
         { RVA_ItemVisualKind, (void*)&hk_ItemVisualKind, (void**)&o_ItemVisualKind, "item visual kind" },
         { RVA_PaperdollSlotUpdate, (void*)&hk_PaperdollSlotUpdate, (void**)&o_PaperdollSlotUpdate, "paperdoll slot update" },
+        { AddressId::ResolveItemDye, (void*)&hk_ResolveItemDye, (void**)&o_ResolveItemDye, "item dye" },
     };
     for (auto& m : hooks) {
         void* tgt = At<void*>(m.address);
@@ -1420,6 +1468,7 @@ DWORD WINAPI Init(LPVOID) {
 #ifndef SLOTMOG_RELEASE
     empty_slots::SetLog(&Log);
 #endif
+    if (!empty_slots::InstallDyes()) { Log("dyes: hook setup failed"); MH_RemoveHook(MH_ALL_HOOKS); return 0; }
     if (!empty_slots::Install({ &FindEmptySlotLooks, &GetCampMode, &HeldTwoHanded, &SelectedWeaponSet, &MakeFixedString, &ItemTemplates, &ItemType, &TwoHandedType, &CrossmogItem })) {
         Log("empty slots: hook setup failed");
         MH_RemoveHook(MH_ALL_HOOKS);
