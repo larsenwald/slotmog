@@ -18,4 +18,12 @@ bool Install(const Callbacks&);
 void Open(uint64_t characterHandle, const char* characterUuid, int slot);
 bool Active();
 
+#ifndef SLOTMOG_RELEASE
+// just opens the normal pop-out so we can look at it
+using Logger = void (*)(const char*, ...);
+bool InstallStockProbe(Logger);
+void RequestStockProbe(uint64_t characterHandle, const char* characterUuid, int slot);
+void UpdateStockProbe(uint8_t* manager);
+#endif
+
 }

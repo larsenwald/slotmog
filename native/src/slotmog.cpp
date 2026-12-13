@@ -1464,6 +1464,13 @@ void __fastcall hk_ReloadProc(uint8_t* system, void** worldRef) {
             else if (c.op == "reload") g_reload.insert(c.h);
             else if (c.op == "comps") CompsSEH(c.h);
             else if (c.op == "inv") InvDump(c.h);
+            else if (c.op == "picker") {
+                char uuid[37];
+                if (!IsPanelSlot(slot) || !MayEdit(c.h) || !PickerCharacterUuid(c.h, uuid))
+                    Log("picker: bad character or slot");
+                else if (g_pickerInstalled) picker::Open(c.h, uuid, slot);
+                else picker::RequestStockProbe(c.h, uuid, slot);
+            }
 #if defined(SLOTMOG_NOESIS_PROBE) && !defined(SLOTMOG_RELEASE)
             else if (c.op == "noesisprobe") noesis_probe::Arm();
             else if (c.op == "noesisvisible") noesis_probe::RequestVisible(true);
@@ -1560,6 +1567,7 @@ DWORD WINAPI Init(LPVOID) {
     g_pickerInstalled = picker::Install({ &PickerPreview, &PickerChoose, &PickerAllowed, &PickerHasLook });
 #ifndef SLOTMOG_RELEASE
     ui::Install(&Log, g_dir);
+    picker::InstallStockProbe(&Log);
 #endif
 #if defined(SLOTMOG_NOESIS_PROBE) && !defined(SLOTMOG_RELEASE)
     noesis_probe::Install(&Log);
