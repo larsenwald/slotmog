@@ -19,9 +19,10 @@ struct Model {
 // Preview/Choose: guid = item uuid, item = handle (0 = look it up)
 struct Action { enum Kind { Set, Clear, Hide, Show, Preview, Choose }; uint64_t chr = 0; int slot = -1; Kind kind = Set; std::string guid; std::string name; uint64_t item = 0; };
 
-extern std::mutex mx;            // guards model, actions, expanded
-extern Model model;
+extern std::mutex mx;
 extern std::vector<Action> actions;
+#ifndef SLOTMOG_RELEASE
+extern Model model;
 extern bool expanded;
 struct PickRequest { uint64_t chr = 0; int slot = -1; };
 extern PickRequest pickRequest;
@@ -31,5 +32,6 @@ bool Fits(int slot, Candidate const& c, bool slotHasItem);
 using LogFn = void (*)(const char*, ...);
 bool Install(LogFn log, std::wstring const& dir);   // MinHook first, caller enables
 void Shutdown();                                     // hooks off first
+#endif
 
 }

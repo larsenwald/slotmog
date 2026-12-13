@@ -1,5 +1,6 @@
 #if defined(SLOTMOG_NOESIS_PROBE) && !defined(SLOTMOG_RELEASE)
 #include "noesis_probe.h"
+#include "picker.h"
 #include "MinHook.h"
 #include "game_addresses.h"
 #include <atomic>
@@ -242,6 +243,7 @@ void ApplyVisibleRequest(void* grid, Request request)
 void OnUpdateWidgets(uint8_t* manager)
 {
     updateOriginal(manager);
+    picker::UpdateStockProbe(manager);
     const auto request = visibleRequest.exchange(Request::None);
     if (request == Request::None)
         return;

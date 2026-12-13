@@ -23,9 +23,17 @@ struct Signature {
 };
 
 constexpr Signature signatures[]{
-#define SIG(name, mode, offset, steam, probe, pattern) {#name, pattern, Mode::mode, offset, probe != 0},
+#define SIGNATURE_0(name, mode, offset, pattern) {#name, pattern, Mode::mode, offset, false},
+#ifdef SLOTMOG_RELEASE
+#define SIGNATURE_1(name, mode, offset, pattern) {nullptr, nullptr, Mode::Direct, 0, true},
+#else
+#define SIGNATURE_1(name, mode, offset, pattern) {#name, pattern, Mode::mode, offset, true},
+#endif
+#define SIG(name, mode, offset, steam, probe, pattern) SIGNATURE_##probe(name, mode, offset, pattern)
 #include "game_signatures.inc"
 #undef SIG
+#undef SIGNATURE_1
+#undef SIGNATURE_0
 };
 static_assert(std::size(signatures) == count);
 std::array<uintptr_t, count> addresses{};
@@ -86,6 +94,15 @@ bool Required(Signature const& signature) {
 #endif
 }
 
+bool Scan(Signature const& signature) {
+#ifdef SLOTMOG_RELEASE
+    return !signature.probe;
+#else
+    (void)signature;
+    return true;
+#endif
+}
+
 }
 
 uintptr_t Address(Id id) { return addresses[static_cast<size_t>(id)]; }
@@ -112,7 +129,7 @@ bool Resolve(uintptr_t imageBase, void (*log)(const char*, ...)) {
     std::array<uint16_t, bucketCount> heads;
     heads.fill(static_cast<uint16_t>(noIndex));
     for (size_t i = 0; i < count; ++i) {
-        if (!Required(signatures[i])) continue;
+        if (!Scan(signatures[i])) continue;
         auto& p = patterns[i];
         p = Parse(signatures[i].text);
         const auto bucket = Bucket(p.key);
@@ -150,17 +167,16 @@ bool Resolve(uintptr_t imageBase, void (*log)(const char*, ...)) {
 
     bool ok = true;
     for (size_t i = 0; i < count; ++i) {
-        if (!Required(signatures[i])) continue;
+        if (!Scan(signatures[i])) continue;
         const auto& p = patterns[i];
-        if (p.matches != 1 || p.result < imageBase || p.result - imageBase >= imageSize) {
+        if (p.matches == 1 && p.result >= imageBase && p.result - imageBase < imageSize) {
+            addresses[i] = p.result;
+        } else {
+            addresses[i] = 0;
             log("signature %s: %s", signatures[i].name,
                 p.matches == 0 ? "missing" : p.matches == 2 ? "ambiguous" : "target outside image");
-            ok = false;
+            if (Required(signatures[i])) ok = false;
         }
-    }
-    if (ok) {
-        for (size_t i = 0; i < count; ++i)
-            if (Required(signatures[i])) addresses[i] = patterns[i].result;
     }
     QueryPerformanceCounter(&finish);
     QueryPerformanceFrequency(&frequency);
