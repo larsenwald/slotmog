@@ -1,9 +1,13 @@
 1405f0aa0 DestroyVisualRequest
+1406cce60 DestroyHeadData
 140702c40 GetCharComponent
+1407841a0 PaperdollHeadSource
 14078b4e0 CopyVisualArray
 140793890 GetItemComponent
 140b0dc30 GetInventorySlots
+140b10fe0 GetItemDyeComponent
 140ecfb20 FindEquipmentType
+140feb670 ResolveItemDye
 141043a30 InsertVisualMapKey
 141104480 FindEquipmentInventory
 141104620 IterateEquipment
@@ -36,9 +40,12 @@
 14199f020 GrowVisualMap
 141b53830 EquipmentSlotFlags
 141b53870 SelectWeaponSockets
+141bbff30 ApplyHeadVisuals
+141bc0470 ApplyItemColors
 141c65da0 CharReloadA
 141c66240 CharReloadC
 141c66b00 CharReloadB
+141c6aec0 PaperdollHeadData
 141fa9490 EquipVisualBuild
 141fa9b60 CanApplyBodyMask
 141fadc1d MaskIteratorReturn
