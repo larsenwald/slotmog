@@ -177,11 +177,33 @@ bool OpenFor(void* widget, const Request& request)
     if (!IsType(dc, "gui::DCAlchemy"))
         return false;
 
-    Component player, character;
+    Component player, character, equipment, slot, command;
     ReadComponent(dc, "CurrentPlayer", player);
     ReadComponent(player.ptr, "SelectedCharacter", character);
     const char* uuid = IsType(character.ptr, "ls.Character") ? UuidText(character.ptr) : nullptr;
-    log("stockprobe: sheet is open on %s, asked for %s", uuid ? uuid : "?", request.uuid);
+    if (!uuid || _stricmp(request.uuid, uuid) != 0)
+        return false;
+
+    ReadComponent(character.ptr, "Equipment", equipment);
+    const char* slotName = SlotProperty(request.slot);
+    if (IsType(equipment.ptr, "ls.VMEquipment"))
+        ReadComponent(equipment.ptr, slotName, slot);
+    ReadComponent(dc, "ShowAvailableEquipmentCommand", command);
+    auto commandType = *At<void**>(Id::NoesisICommandType);
+    auto callable = commandType && command.ptr
+                        ? At<void* (*)(void*, void*)>(Id::NoesisCast)(commandType, command.ptr)
+                        : nullptr;
+    if (!IsType(slot.ptr, "ls.VMEquipmentSlot") ||
+        Read<uint8_t>(slot.ptr, 0x48) != request.slot ||
+        Read<uint64_t>(slot.ptr, 0x120) != request.character || !callable ||
+        !Virtual<bool (*)(void*, void*)>(callable, 7)(callable, slot.ptr))
+    {
+        log("stockprobe: missing something (%s)", slotName);
+        return true;
+    }
+
+    Virtual<void (*)(void*, void*)>(callable, 8)(callable, slot.ptr);
+    log("stockprobe: opened %s for %016llx", slotName, request.character);
     return true;
 }
 
@@ -233,7 +255,7 @@ bool InstallStockProbe(Logger logger)
     constexpr Id required[] = {
         Id::UpdateWidgets, Id::GetChildren, Id::CollectionCount, Id::CollectionGet,
         Id::GetDataContext, Id::GetTypeName, Id::NoesisElementName, Id::NoesisSymbol,
-        Id::NoesisFindDeclaredProperty};
+        Id::NoesisFindDeclaredProperty, Id::NoesisICommandType, Id::NoesisCast};
     for (Id id : required)
     {
         if (!game_addresses::Address(id))
