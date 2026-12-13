@@ -234,8 +234,8 @@ using StorageIndex_t = uint16_t*(__fastcall*)(void* map, uint64_t handle);
 using ComponentFromStorage_t = void**(__fastcall*)(void* world, void** out, uint64_t handle, StorageRef* ref, uint16_t type, uint64_t size);
 
 // returns nullptr if it doesn't have the component. the game's one asserts
-void* GetComponentRaw(void* world, uint64_t h, AddressId typeId, size_t size) {
-    if (!world || (h >> 54) > 0x40 || h == NullHandle) return nullptr;
+void* GetComponentByTid(void* world, uint64_t h, uint16_t const* typeIdGlobal, size_t size) {
+    if (!typeIdGlobal || !world || (h >> 54) > 0x40 || h == NullHandle) return nullptr;
     auto sc = *reinterpret_cast<uint8_t**>(reinterpret_cast<uint8_t*>(world) + 0x210);
     if (!sc) return nullptr;
     uint16_t* si = At<StorageIndex_t>(RVA_StorageIndexForHandle)(sc + 0x50, h);
@@ -249,10 +249,14 @@ void* GetComponentRaw(void* world, uint64_t h, AddressId typeId, size_t size) {
     while (i >= 0 && keys[i] != h) i = next[i];
     if (i < 0) return nullptr;
     StorageRef ref{ storage, reinterpret_cast<uint32_t*>(*reinterpret_cast<uint8_t**>(storage + 0x1f0))[i] };
-    uint16_t type = *At<uint16_t*>(typeId) & 0x7fff;
+    uint16_t type = *typeIdGlobal & 0x7fff;
     alignas(16) void* out[4] = {};   // writes 16 bytes!
     void** r = At<ComponentFromStorage_t>(RVA_ComponentFromStorage)(world, out, h, &ref, type, size);
     return r ? *r : nullptr;
+}
+
+void* GetComponentRaw(void* world, uint64_t h, AddressId typeId, size_t size) {
+    return GetComponentByTid(world, h, At<uint16_t*>(typeId), size);
 }
 
 uint32_t* GovTemplateId(uint64_t item) { return reinterpret_cast<uint32_t*>(GetComponentRaw(g_world, item, TID_GameObjectVisual, 0x14)); }
@@ -760,6 +764,68 @@ std::map<Guid, uint64_t> LiveCharacters() {
     return out;
 }
 
+// co-op permissions
+//
+// you can dress your own tav + companions assigned to you. ReservedForComponent.UserID on the HOST's client:
+// 1 or 65537 = host, (peerId << 16) | 1 = peer. peers can't tell (they see the host's companions as their own) so the
+// host refuses bad edits and sends "M" lines with who's theirs
+uint16_t* g_tidReservedFor = nullptr;
+std::set<Guid> g_ourCharacters;          // peer: who we can dress
+bool g_ourCharactersKnown = false;
+
+int ReservedUserSEH(uint64_t chr) {
+    __try {
+        auto u = static_cast<int*>(GetComponentByTid(g_world, chr, g_tidReservedFor, 4));
+        return u ? *u : -1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return -1; }
+}
+
+// 1 = host, n = peer n, -1 = nobody
+int OwnerPeer(uint64_t chr) {
+    if (!g_tidReservedFor) return -1;
+    const int user = ReservedUserSEH(chr);
+    if (user < 0) return -1;
+    return (user >> 16) <= 1 ? 1 : user >> 16;
+}
+
+// needs g_mx
+bool MayEdit(uint64_t chr) {
+    if (net_sync::IsRemoteClient()) {
+        if (!g_ourCharactersKnown) return true;   // old host without M lines
+        Guid g;
+        return UuidOf(chr, g) && g_ourCharacters.count(g) > 0;
+    }
+    if (!g_tidReservedFor) return true;          // no idea, allow it
+    const int owner = OwnerPeer(chr);
+    return owner == 1 || owner == -1;            // solo or host's party
+}
+
+net_sync::Uuids EditableBy(int peer) {
+    net_sync::Uuids out;
+    std::lock_guard<std::recursive_mutex> lk(g_mx);
+    for (auto& [k, item] : g_seen) {
+        Guid g;
+        if (OwnerPeer(k.first) == peer && UuidOf(k.first, g) &&
+            std::find_if(out.begin(), out.end(), [&](auto const& u) { return u[0] == g.first && u[1] == g.second; }) == out.end())
+            out.push_back({ g.first, g.second });
+    }
+    return out;
+}
+
+void ApplyEditable(net_sync::Uuids const& uuids) {
+    std::lock_guard<std::recursive_mutex> lk(g_mx);
+    g_ourCharacters.clear();
+    for (auto const& u : uuids) g_ourCharacters.insert({ u[0], u[1] });
+    g_ourCharactersKnown = true;
+}
+
+// host: hash of who owns who, resend when it changes
+uint64_t OwnershipFingerprint() {
+    uint64_t h = 1469598103934665603ull;
+    for (auto& [k, item] : g_seen) { h = (h ^ k.first) * 1099511628211ull; h = (h ^ (uint64_t)(int64_t)OwnerPeer(k.first)) * 1099511628211ull; }
+    return h;
+}
+
 // refresh whatever's different between the two lists
 void RefreshChanged(std::map<LookKey, Look> const& oldSlots, std::set<LookKey> const& oldHidden) {
     std::set<LookKey> changed;
@@ -795,14 +861,22 @@ void ApplyHostList(save_looks::Records const& records) {
 }
 
 // host: edit from a peer
-void ApplyPeerOp(net_sync::Op const& op, int peer) {
+bool ApplyPeerOp(net_sync::Op const& op, int peer) {
     std::lock_guard<std::recursive_mutex> lk(g_mx);
     const LookKey key{ { op.uuid[0], op.uuid[1] }, op.slot };
+    if (g_tidReservedFor) {
+        auto live = LiveCharacters();
+        auto it = live.find(key.first);
+        if (it == live.end() || OwnerPeer(it->second) != peer) {
+            Log("net: peer %d can't edit %016llx%016llx", peer, op.uuid[0], op.uuid[1]);
+            return false;
+        }
+    }
     auto oldSlots = g_slots; auto oldHidden = g_hidden;
     switch (op.kind) {
     case net_sync::Op::Set: {
         Look l; l.guid = op.templateId; l.name = op.name; l.resolved = true;
-        if (!ResolveLookSEH(l)) { Log("net: peer %d: template %s not found", peer, op.templateId.c_str()); return; }
+        if (!ResolveLookSEH(l)) { Log("net: peer %d: template %s not found", peer, op.templateId.c_str()); return false; }
         g_slots[key] = l;
         break;
     }
@@ -813,6 +887,7 @@ void ApplyPeerOp(net_sync::Op const& op, int peer) {
     Log("net: peer %d: slot %d %s", peer, op.slot, op.kind == net_sync::Op::Set ? op.templateId.c_str() : op.kind == net_sync::Op::Clear ? "cleared" : op.kind == net_sync::Op::Hide ? "hidden" : "shown");
     g_rev++;
     RefreshChanged(oldSlots, oldHidden);
+    return true;
 }
 
 bool RestoreAllLockedSEH() {
@@ -975,7 +1050,7 @@ void AppendSlotRows(MenuBuild const& mb) {
     {
         std::lock_guard<std::recursive_mutex> lk(g_mx);
         at = EquippedAt(mb.item);
-        if (at.second < 0 || !IsPanelSlot(at.second)) return;
+        if (at.second < 0 || !IsPanelSlot(at.second) || !MayEdit(at.first)) return;
         Guid g;
         if (UuidOf(at.first, g)) { hasLook = g_slots.count({ g, at.second }) > 0; hidden = g_hidden.count({ g, at.second }) > 0; }
         g_menuTarget = { at.first, at.second };
@@ -1029,6 +1104,7 @@ bool OpenEmptySlotMenuImpl(uint8_t* behavior, void* sender, uint8_t* args) {
         std::lock_guard<std::recursive_mutex> lk(g_mx);
         Guid guid;
         if (!UuidOf(character, guid)) EMPTY_FAIL(6);
+        if (!MayEdit(character)) EMPTY_FAIL(11);
         hasLook = g_slots.count({ guid, slot }) != 0;
         hidden = g_hidden.count({ guid, slot }) != 0;
     }
@@ -1178,10 +1254,12 @@ void UpdatePanel() {
     { std::lock_guard<std::mutex> lk(ui::mx); acts.swap(ui::actions); expanded = ui::expanded; }
     uint64_t chr = 0;
     bool open = PanelOpenFor(chr);
+    if (open) { std::lock_guard<std::recursive_mutex> lk(g_mx); open = MayEdit(chr); }   // someone else's character
     ui::Model m;
     {
         std::lock_guard<std::recursive_mutex> lk(g_mx);
         for (auto& a : acts) {
+            if (!MayEdit(a.chr)) { Log("not ours: %016llx", a.chr); continue; }
             switch (a.kind) {
             case ui::Action::Clear: ClearSlotLook(a.chr, a.slot); break;
             case ui::Action::Set: SetSlotLook(a.chr, a.slot, a.guid, a.name); break;
@@ -1231,6 +1309,13 @@ void __fastcall hk_ReloadProc(uint8_t* system, void** worldRef) {
     if (*worldRef && g_world == *worldRef) {
         UpdatePanel();
         bool wc = std::exchange(g_netWorldChanged, false);
+        static unsigned ownerFrame = 0;
+        static uint64_t ownerPrint = 0;
+        if (++ownerFrame % 30 == 0 && !net_sync::IsRemoteClient()) {   // companion switched player, send it again
+            std::lock_guard<std::recursive_mutex> lk(g_mx);
+            const uint64_t print = OwnershipFingerprint();
+            if (print != ownerPrint) { ownerPrint = print; g_rev++; }
+        }
         net_sync::Tick(g_rev, wc);
         static unsigned frame = 0;
         if (++frame % 10 == 0) { std::lock_guard<std::recursive_mutex> lk(g_mx); if (!g_applied.empty()) KeepLookTypesSEH(); }
@@ -1310,6 +1395,9 @@ DWORD WINAPI Init(LPVOID) {
         Log("missing addresses, not starting");
         return 0;
     }
+    g_tidReservedFor = reinterpret_cast<uint16_t*>(game_addresses::ComponentTypeId("eoc::user::ReservedForComponent", &Log));
+    if (g_tidReservedFor) Log("party ownership: found (%p)", (void*)((uintptr_t)g_tidReservedFor - g_base));
+    else Log("party ownership: not found!! anyone can edit anyone");
     WaitForGameStartup();
     if (MH_Initialize() != MH_OK) { Log("MH_Initialize failed"); return 0; }
     struct { AddressId address; void* hk; void** orig; const char* name; } hooks[] = {
@@ -1342,7 +1430,7 @@ DWORD WINAPI Init(LPVOID) {
         MH_RemoveHook(MH_ALL_HOOKS);
         return 0;
     }
-    if (!net_sync::Install({ &CaptureLooks, &ApplyHostList, &ApplyPeerOp, &Log }, g_dir))
+    if (!net_sync::Install({ &CaptureLooks, &ApplyHostList, &ApplyPeerOp, &EditableBy, &ApplyEditable, &Log }, g_dir))
         Log("net: co-op sync unavailable");
     ui::Install(&Log, g_dir);
 #if defined(SLOTMOG_NOESIS_PROBE) && !defined(SLOTMOG_RELEASE)

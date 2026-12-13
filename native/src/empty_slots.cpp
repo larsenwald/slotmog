@@ -558,7 +558,9 @@ void ResolveFamiliesWithLooks(void* context, uint64_t* main, uint64_t* off, uint
     }
     else if (mainLook)
         mainTwoHanded = cb.twoHandedType(mainType);
-    const bool offLook = !offReal && !mainTwoHanded && looks.templates[offSlot] && TemplateType(looks.templates[offSlot], offType);
+    // shield looks on an empty hand stay on the back, no shield stance
+    const bool offLook = !offReal && !mainTwoHanded && looks.templates[offSlot] && !IsShield(looks.templates[offSlot]) &&
+                         TemplateType(looks.templates[offSlot], offType);
     if (!mainLook && !offLook)
         return;
     auto assign = [](uint32_t* out, const uint32_t* family)
@@ -596,7 +598,7 @@ bool OneHandedGrip(const TypeGuid* type, uint8_t slot)
     if (!otherHeld && !worldContext && !(cb.twoHandedType && cb.twoHandedType(lookType)))
     { // paperdoll: off-hand look
         Looks looks;
-        otherHeld = cb.findLooks(world, character, looks) && looks.templates[other] &&
+        otherHeld = cb.findLooks(world, character, looks) && looks.templates[other] && !IsShield(looks.templates[other]) &&
                     Game<SlotVisible>(AddressId::IsEquipmentVisible)(cb.campMode(world, character), other, 0);
     }
     if (otherHeld)
@@ -705,6 +707,9 @@ void AddPaperdollLook(void* request, uint8_t slot, void* params)
     // can't hold a 2H look next to a real off hand item, keep it put away
     uint8_t drawn = (flags >> 3) & 1;
     if ((slot == 3 || slot == 5) && LookTakesBothHands(itemTemplate) && HasItem(world, character, slot + 1))
+        drawn = 0;
+    // always on the back
+    if ((slot == 4 || slot == 6) && IsShield(itemTemplate))
         drawn = 0;
     if (FillWeaponVisual(request, itemTemplate, slot))
         SetWeaponSockets(request, itemTemplate, slot, drawn);

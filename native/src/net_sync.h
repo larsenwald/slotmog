@@ -1,7 +1,9 @@
 #pragma once
 
 #include <cstdint>
+#include <array>
 #include <string>
+#include <vector>
 #include "save_looks.h"
 
 // co-op. host's list wins, everyone with the mod mirrors it. no mod = you just see normal gear.
@@ -21,10 +23,14 @@ struct Op {
 	std::string name;
 };
 
+using Uuids = std::vector<std::array<uint64_t, 2>>;
+
 struct Callbacks {
 	save_looks::Records (*snapshot)();
 	void (*applyFull)(save_looks::Records const &); // peer: overwrite ours
-	void (*applyOp)(Op const &, int fromPeer);      // host: a peer's edit
+	bool (*applyOp)(Op const &, int fromPeer);      // host: edit from a peer. false = refused, peer gets the list again
+	Uuids (*editableBy)(int peer);                  // host: who this peer can dress
+	void (*applyEditable)(Uuids const &);           // peer: who we can dress
 	void (*log)(const char *, ...);
 };
 

@@ -14,6 +14,7 @@
 #include <vector>
 #include "MinHook.h"
 #include "net_sync.h"
+#include <map>
 #include "game_addresses.h"
 
 namespace net_sync
@@ -574,6 +575,17 @@ std::string fullPayload()
 	for (auto const &r : g_cb.snapshot()) s += line(r.uuid[0], r.uuid[1], r.slot, r.hidden ? 1 : 0, r.templateId, r.name);
 	return s;
 }
+// one "M <uuid>" per character this peer can dress
+std::string editableLines(int peer)
+{
+	std::string s;
+	char line[48];
+	for (auto const &u : g_cb.editableBy(peer)) {
+		snprintf(line, sizeof line, "M %016llx %016llx\n", (unsigned long long)u[0], (unsigned long long)u[1]);
+		s += line;
+	}
+	return s;
+}
 
 }
 
@@ -657,11 +669,17 @@ void Tick(uint32_t rev, bool worldChanged)
 				op.uuid[0] = a;
 				op.uuid[1] = b;
 				op.kind = (Op::Kind)kind;
-				g_cb.applyOp(op, p.peer);
+				if (!g_cb.applyOp(op, p.peer)) wantFull.insert(p.peer); // refused, resend so the peer undoes it
 			});
 		} else if (!p.toServerSide && p.bytes[0] == 'F' && hostReady) {
 			save_looks::Records records;
+			Uuids editable;
 			forLines(p.bytes, [&](std::string const &line) {
+				unsigned long long x, y;
+				if (line.size() > 2 && line[0] == 'M' && line[1] == ' ') {
+					if (sscanf(line.c_str() + 2, "%llx %llx", &x, &y) == 2) editable.push_back({x, y});
+					return;
+				}
 				save_looks::Record r{};
 				int hidden = 0;
 				uint64_t a, b;
@@ -672,7 +690,8 @@ void Tick(uint32_t rev, bool worldChanged)
 				if (!r.hidden && r.templateId.empty()) return;
 				records.push_back(std::move(r));
 			});
-			g_cb.log("net: host's list: %zu records", records.size());
+			g_cb.log("net: host's list: %zu records, %zu characters ours", records.size(), editable.size());
+			g_cb.applyEditable(editable);
 			g_cb.applyFull(records);
 		}
 	}
@@ -683,12 +702,14 @@ void Tick(uint32_t rev, bool worldChanged)
 	bool changed = rev != g_sentRev;
 	if (!changed && wantFull.empty()) return;
 	std::string full = fullPayload();
-	std::lock_guard<std::mutex> lk(g_mx);
+	std::map<int, std::string> payload; // before the lock! callbacks take g_mx in slotmog.cpp
 	for (int peer : peers)
-		if (changed || wantFull.count(peer)) {
-			std::erase_if(g_outbox, [&](Packet const &p) { return p.toServerSide && p.peer == peer && p.bytes[0] == 'F'; });
-			g_outbox.push_back({true, peer, full});
-		}
+		if (changed || wantFull.count(peer)) payload[peer] = full + editableLines(peer);
+	std::lock_guard<std::mutex> lk(g_mx);
+	for (auto &[peer, bytes] : payload) {
+		std::erase_if(g_outbox, [&](Packet const &p) { return p.toServerSide && p.peer == peer && p.bytes[0] == 'F'; });
+		g_outbox.push_back({true, peer, std::move(bytes)});
+	}
 	g_sentRev = rev;
 }
 
