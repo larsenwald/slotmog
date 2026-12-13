@@ -398,6 +398,8 @@ void AddWorldLooks(void* out, void* world, void* input, void* resources, const W
             continue;
         if (IsWeaponSlot(slot) && (slot >= 5) != ranged)
             continue;
+        if (slot == 4 && IsShield(itemTemplate))
+            continue; // put away shields don't go anywhere
         // off hand looks on empty slots stay put away, even next to a 2H
 
         if (slot == 0 && context.helmetBuilt)
@@ -489,13 +491,12 @@ void SetLog(void (*log)(const char*, ...))
     logFn = log;
 }
 
-// the game has nowhere to put a shield so it just vanishes. every skeleton has a Dummy_Sheath_Shield bone that
-// nothing uses though, hang it there
+// grip for a main hand with a look, see OneHandedGrip
 SelectSockets originalSelectSockets;
 bool OneHandedGrip(const TypeGuid* type, uint8_t slot);
 
-void SelectSocketsWithShield(const TypeGuid* type, uint8_t drawn, uint8_t offHand, uint8_t versatile, uint8_t twoHanded,
-                             uint8_t slot, uint32_t* bone, uint32_t* sourceBone)
+void SelectSocketsWithGrip(const TypeGuid* type, uint8_t drawn, uint8_t offHand, uint8_t versatile, uint8_t twoHanded,
+                           uint8_t slot, uint32_t* bone, uint32_t* sourceBone)
 {
     // versatile flag here really means "held in one hand". game sets it from the real weapon so a greataxe look
     // ended up in the shield hand
@@ -516,13 +517,6 @@ void SelectSocketsWithShield(const TypeGuid* type, uint8_t drawn, uint8_t offHan
         }
     }
     originalSelectSockets(type, drawn, offHand, versatile, twoHanded, slot, bone, sourceBone);
-    if (drawn || !type || !IsShieldType(*type))
-        return;
-    static uint32_t shieldBone = 0xFFFFFFFF;
-    if (shieldBone == 0xFFFFFFFF && cb.fixedString)
-        shieldBone = cb.fixedString("Dummy_Sheath_Shield");
-    if (shieldBone != 0xFFFFFFFF)
-        Game<SetFixedString>(AddressId::AssignFixedString)(bone, &shieldBone);
 }
 
 // Paperdoll stance comes from the real items, so with an empty hand you just stood there with your arms down and the
@@ -621,7 +615,7 @@ void ResolveFamiliesWithLooks(void* context, uint64_t* main, uint64_t* off, uint
     }
     else if (mainLook)
         mainTwoHanded = cb.twoHandedType(mainType);
-    // shield looks on an empty hand stay on the back, no shield stance
+    // no shield looks on an empty hand so no shield stance
     const bool offLook = !offReal && !mainTwoHanded && looks.templates[offSlot] && !IsShield(looks.templates[offSlot]) &&
                          TemplateType(looks.templates[offSlot], offType);
     if (!mainLook && !offLook)
@@ -673,7 +667,7 @@ bool OneHandedGrip(const TypeGuid* type, uint8_t slot)
 bool Install(const Callbacks& callbacks)
 {
     cb = callbacks;
-    return MH_CreateHook(Game<void*>(AddressId::SelectWeaponSockets), &SelectSocketsWithShield,
+    return MH_CreateHook(Game<void*>(AddressId::SelectWeaponSockets), &SelectSocketsWithGrip,
                          reinterpret_cast<void**>(&originalSelectSockets)) == MH_OK &&
            MH_CreateHook(Game<void*>(AddressId::PaperdollWeaponAnimationSet), &PickPaperdollAnimationSet,
                          reinterpret_cast<void**>(&originalPickAnimationSet)) == MH_OK &&
@@ -683,37 +677,6 @@ bool Install(const Callbacks& callbacks)
                          reinterpret_cast<void**>(&originalWorldCharacter)) == MH_OK &&
            MH_CreateHook(Game<void*>(AddressId::IterateEquipment), &MaskIterator,
                          reinterpret_cast<void**>(&originalIterate)) == MH_OK;
-}
-
-// put away shields aren't in the slot map. add it back on its sheath bone if the melee set is showing
-void AddSheathedShield(void* out, void* world, void* input, void* resources, const WorldContext& context)
-{
-    constexpr uint8_t slot = 4;
-    if (!context.characterTemplate || !world || !resources || !cb.itemTemplates)
-        return;
-    auto owner = Field<uint64_t*>(input, 0x70);
-    uint64_t character = owner ? *owner : Field<uint64_t>(input, 0x80);
-    if (!IsValid(character))
-        return;
-    auto slots = Field<void*>(input, 0);
-    auto inMap = static_cast<uint64_t*>(MapValue<uint8_t>(slots, slot));
-    if (inMap && IsValid(*inMap))
-        return;
-    uint64_t item = NullItem;
-    Game<FindEquipment>(AddressId::FindEquippedItem)(&item, world, &character, slot, false);
-    if (!IsValid(item) || RangedSetActive(world, character, slots))
-        return;
-    if (!Game<SlotVisible>(AddressId::IsEquipmentVisible)(cb.campMode(world, character), slot, context.bodyFlags))
-        return;
-    void* real = nullptr;
-    void* shown = cb.itemTemplates(item, &real);
-    if (!shown || !real || !IsShield(real))
-        return;
-    VisualRequest request;
-    Game<InitRequest>(AddressId::InitVisualRequest)(&request);
-    if (FillWeaponVisual(&request, shown, slot) && SetWeaponSockets(&request, shown, slot, 0))
-        SubmitWorldRequest(out, input, resources, character, slots, request, slot);
-    Game<void (*)(void*)>(AddressId::DestroyVisualRequest)(&request);
 }
 
 void* BuildWorld(void* out, void** world, void* input, void* resources, void* fallback, void* callbacks,
@@ -728,7 +691,6 @@ void* BuildWorld(void* out, void** world, void* input, void* resources, void* fa
     original(out, world, input, resources, fallback, callbacks);
     worldContext = previous;
     AddWorldLooks(out, *world, input, resources, context);
-    AddSheathedShield(out, *world, input, resources, context);
     Game<void (*)(void*)>(AddressId::DestroyVisualRequest)(&context.helmet);
     return out;
 }
@@ -801,9 +763,8 @@ void AddPaperdollLook(void* request, uint8_t slot, void* params)
     }
     if ((slot == 3 || slot == 5) && LookTakesBothHands(itemTemplate) && HasItem(world, character, slot + 1))
         drawn = 0;
-    // always on the back
-    if ((slot == 4 || slot == 6) && IsShield(itemTemplate))
-        drawn = 0;
+    if (slot == 4 && IsShield(itemTemplate))
+        return; // put away shields don't go anywhere
     if (FillWeaponVisual(request, itemTemplate, slot))
         SetWeaponSockets(request, itemTemplate, slot, drawn);
 }
