@@ -991,6 +991,7 @@ void CompsSEH(uint64_t h) {
 
 // dev commands, %LOCALAPPDATA%\Slotmog\dev_cmd.txt, deleted after reading
 //   slot <char> <slot> <templateGuid>   unslot <char> <slot>   clearall   reload <char>   comps <entity>
+//   picker <char> <slot>
 DWORD WINAPI CmdThread(LPVOID) {
     std::wstring path = g_dir + L"\\dev_cmd.txt";
     while (!g_quit) {
