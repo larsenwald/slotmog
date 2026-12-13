@@ -1059,6 +1059,30 @@ bool ApplyPeerOp(net_sync::Op const& op, int peer) {
     return true;
 }
 
+#ifndef SLOTMOG_RELEASE
+// dev: dump equipment types from etypes.txt (one guid per line) for pose_check
+void DumpTypes() {
+    FILE* f = _wfopen((g_dir + L"\\etypes.txt").c_str(), L"r");
+    if (!f) return;
+    char line[128];
+    while (fgets(line, sizeof line, f)) {
+        if (strlen(line) < 36) continue;
+        const Guid g = TypeGuid(line);
+        const uint64_t type[2] = { g.first, g.second };
+        auto r = reinterpret_cast<const uint8_t*(__fastcall*)(const void*)>(g_base + 0xecfb20)(type);
+        if (!r) { Log("etype %.36s none", line); continue; }
+        std::string out;
+        for (int off = 0x1c; off <= 0x38; off += 4) {
+            const uint32_t id = *reinterpret_cast<const uint32_t*>(r + off);
+            auto t = id == 0xFFFFFFFF ? nullptr : FsString(id);
+            out += std::string(" ") + (t && *t ? t : "-");
+        }
+        Log("etype %.36s%s", line, out.c_str());
+    }
+    fclose(f);
+}
+#endif
+
 bool RestoreAllLockedSEH() {
     __try {
         for (auto& [h, a] : g_applied) RestoreItem(h, a);
@@ -1505,6 +1529,7 @@ void __fastcall hk_ReloadProc(uint8_t* system, void** worldRef) {
             sscanf(c.args.c_str(), "%d %127s", &slot, guid);
             if (c.op == "slot" && slot >= 0 && guid[0]) SetSlotLook(c.h, slot, guid);
             else if (c.op == "unslot" && slot >= 0) ClearSlotLook(c.h, slot);
+            else if (c.op == "etypes") DumpTypes();
             else if (c.op == "clearall") {
                 std::vector<SlotKey> live;
                 for (auto& [k, item] : g_seen) live.push_back(k);
