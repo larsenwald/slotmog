@@ -19,9 +19,11 @@ bool Active()
 #ifndef SLOTMOG_RELEASE
 #include "game_addresses.h"
 #include "MinHook.h"
-#include <atomic>
+#include <algorithm>
 #include <cstring>
 #include <mutex>
+#include <string>
+#include <vector>
 #include <windows.h>
 
 namespace picker
@@ -85,13 +87,11 @@ T At(Id id)
 {
     return game_addresses::Get<T>(id);
 }
-
 template <class T>
 T Virtual(void* object, unsigned slot)
 {
     return (*static_cast<T**>(object))[slot];
 }
-
 template <class T>
 T Read(void* object, unsigned offset)
 {
@@ -100,63 +100,234 @@ T Read(void* object, unsigned offset)
     return value;
 }
 
+// Noesis stuff
+void AddRef(void* c)
+{
+    if (c)
+        InterlockedIncrement(reinterpret_cast<volatile LONG*>(static_cast<uint8_t*>(c) + 8));
+}
+void Release(void* c)
+{
+    if (c && InterlockedDecrement(reinterpret_cast<volatile LONG*>(static_cast<uint8_t*>(c) + 8)) == 0)
+        Virtual<void (*)(void*)>(c, 4)(c);
+}
+
 void* ClassOf(void* object)
 {
     return object ? Virtual<Getter>(object, 2)(object) : nullptr;
 }
-
-bool IsType(void* object, const char* expected)
+const char* TypeName(void* object)
 {
     void* type = ClassOf(object);
-    const char* name = type ? At<const char* (*)(void*)>(Id::GetTypeName)(type) : nullptr;
+    return type ? At<const char* (*)(void*)>(Id::GetTypeName)(type) : nullptr;
+}
+bool IsType(void* object, const char* expected)
+{
+    const char* name = TypeName(object);
     return name && std::strcmp(name, expected) == 0;
 }
 
-// these all return retained
+// vtable 14 = GetVisualChildrenCount, 15 = GetVisualChild(i) (not retained), parent is +0xa8
+uint32_t ChildCount(void* v)
+{
+    return Virtual<uint32_t (*)(void*)>(v, 14)(v);
+}
+void* Child(void* v, uint32_t i)
+{
+    return Virtual<void* (*)(void*, uint32_t)>(v, 15)(v, i);
+}
+void* Parent(void* v)
+{
+    return Read<void*>(v, 0xa8);
+}
+const char* ElementName(void* v)
+{
+    return At<const char* (*)(void*)>(Id::NoesisElementName)(v);
+}
+
+bool IsWithin(void* v, void* ancestor)
+{
+    for (int depth = 0; v && depth < 64; ++depth, v = Parent(v))
+        if (v == ancestor)
+            return true;
+    return false;
+}
+
+void* FindNamed(void* v, const char* name, int depth = 0)
+{
+    if (!v || depth > 80)
+        return nullptr;
+    const char* n = ElementName(v);
+    if (n && std::strcmp(n, name) == 0)
+        return v;
+    const uint32_t count = ChildCount(v);
+    for (uint32_t i = 0; i < count && i < 4096; ++i)
+        if (void* r = FindNamed(Child(v, i), name, depth + 1))
+            return r;
+    return nullptr;
+}
+
+void FindTyped(void* v, const char* type, std::vector<void*>& out, int depth = 0)
+{
+    if (!v || depth > 40)
+        return;
+    if (IsType(v, type))
+    {
+        out.push_back(v);
+        return;
+    }
+    const uint32_t count = ChildCount(v);
+    for (uint32_t i = 0; i < count && i < 4096; ++i)
+        FindTyped(Child(v, i), type, out, depth + 1);
+}
+
+// Dependency properties. Set through the value manager (dp+0x18, vtable 17:
+// SetValue(manager, object, dp, value*, priority, expression, metadata, destination)).
+void* DP(Id staticId)
+{
+    auto p = At<void**>(staticId);
+    return p ? *p : nullptr;
+}
+void* ValuePtr(void* object, Id dpId, uint32_t size)
+{
+    void* dp = DP(dpId);
+    return dp ? getValueRaw(object, dp, size) : nullptr;
+}
+// We write to the animation layer so bindings and styles keep working underneath.
+// destination 1 overwrites the base value and the layout never hears about it, needs to be 2
+constexpr int Destination_Animation = 2; // 0 base value, 1 current value (written over the base), 2 animation (flag 8, value at +0x10)
+void SetAnimated(void* object, Id dpId, const void* value)
+{
+    void* dp = DP(dpId);
+    void* manager = dp ? Read<void*>(dp, 0x18) : nullptr;
+    if (!manager)
+        return;
+    Virtual<void (*)(void*, void*, void*, const void*, uint8_t, void*, void*, int)>(manager, 17)(
+        manager, object, dp, value, 0, nullptr, nullptr, Destination_Animation);
+}
+// 0 Visible, 1 Hidden, 2 Collapsed
+void SetAnimatedVisibility(void* object, int visibility)
+{
+    SetAnimated(object, Id::NoesisVisibilityDP, &visibility);
+}
+void ClearAnimated(void* object, Id dpId)
+{
+    void* dp = DP(dpId);
+    void* manager = dp ? Read<void*>(dp, 0x18) : nullptr;
+    if (manager)
+        Virtual<void (*)(void*, void*, void*)>(manager, 18)(manager, object, dp);
+}
+
+// Noesis::String: u32 size, u32 (capacity | inline flag in top byte), then 23 chars inline or a pointer
+struct NsString
+{
+    uint32_t size;
+    uint32_t capacityFlags;
+    union
+    {
+        char inline_[24];
+        const char* heap;
+    };
+};
+std::string ReadString(const void* s)
+{
+    if (!s)
+        return {};
+    auto str = static_cast<const NsString*>(s);
+    const bool isInline = (str->capacityFlags >> 24) & 1;
+    const char* chars = isInline ? str->inline_ : str->heap;
+    return chars ? std::string(chars, str->size) : std::string();
+}
+// max 23 chars
+NsString InlineString(const char* text)
+{
+    NsString s{};
+    s.size = static_cast<uint32_t>(strlen(text));
+    s.capacityFlags = 0x01000017;
+    std::memcpy(s.inline_, text, s.size + 1);
+    return s;
+}
+
+// view model property by name (descriptor vtable 3), returns retained
 class Component
 {
 public:
     Component() = default;
     Component(const Component&) = delete;
     Component& operator=(const Component&) = delete;
-    ~Component()
-    {
-        if (!ptr)
-            return;
-        auto* count = reinterpret_cast<volatile LONG*>(static_cast<uint8_t*>(ptr) + 8);
-        if (InterlockedDecrement(count) == 0)
-            Virtual<void (*)(void*)>(ptr, 4)(ptr);
-    }
+    ~Component() { Release(ptr); }
     void* ptr = nullptr;
 };
-
 void* Property(void* object, const char* name)
 {
     if (!object)
         return nullptr;
     uint32_t symbol = At<uint32_t (*)(const char*)>(Id::NoesisSymbol)(name);
     for (void* type = ClassOf(object); type; type = Read<void*>(type, 0x28))
-    {
-        auto prop = At<void* (*)(void*, uint32_t)>(Id::NoesisFindDeclaredProperty)(type, symbol);
-        if (prop)
+        if (auto prop = At<void* (*)(void*, uint32_t)>(Id::NoesisFindDeclaredProperty)(type, symbol))
             return prop;
-    }
     return nullptr;
 }
-
 void ReadComponent(void* object, const char* name, Component& value)
 {
     if (void* prop = Property(object, name))
         Virtual<void** (*)(void*, void**, void*)>(prop, 3)(prop, &value.ptr, object);
 }
-
-const char* UuidText(void* character)
+// ls.Character / ls.VMItem EntityUUID
+std::string Uuid(void* entityVm)
 {
-    void* prop = Property(character, "EntityUUID");
-    auto string = prop ? Virtual<void* (*)(void*, void*)>(prop, 1)(prop, character) : nullptr;
-    if (!string || Read<uint32_t>(string, 0) != 36)
+    void* prop = Property(entityVm, "EntityUUID");
+    auto s = prop ? Virtual<void* (*)(void*, void*)>(prop, 1)(prop, entityVm) : nullptr;
+    std::string u = ReadString(s);
+    return u.size() == 36 ? u : std::string();
+}
+void* ICommand(void* command)
+{
+    auto type = *At<void**>(Id::NoesisICommandType);
+    return type && command ? At<void* (*)(void*, void*)>(Id::NoesisCast)(type, command) : nullptr;
+}
+void ExecuteCommand(void* dc, const char* name, void* param)
+{
+    Component command;
+    ReadComponent(dc, name, command);
+    void* c = ICommand(command.ptr);
+    if (c && Virtual<bool (*)(void*, void*)>(c, 7)(c, param))
+        Virtual<void (*)(void*, void*)>(c, 8)(c, param);
+    else
+        log("picker: %s unavailable", name);
+}
+
+const char* SlotProperty(int slot)
+{
+    switch (slot)
+    {
+    case 0:
+        return "Helmet";
+    case 1:
+        return "Breast";
+    case 2:
+        return "Cloak";
+    case 3:
+        return "MeleeMainHand";
+    case 4:
+        return "MeleeOffHand";
+    case 5:
+        return "RangedMainHand";
+    case 6:
+        return "RangedOffHand";
+    case 9:
+        return "Boots";
+    case 10:
+        return "Gloves";
+    case 17:
+        return "VanityBody";
+    case 18:
+        return "VanityBoots";
+    default:
         return nullptr;
-    return Read<uint8_t>(string, 7) ? static_cast<const char*>(string) + 8 : Read<const char*>(string, 8);
+    }
+}
+
 }
 
 void* ContentRoot(uint8_t* manager)
@@ -305,6 +476,5 @@ void UpdateStockProbe(uint8_t* manager)
     if (installed.load())
         RunStockProbeGuarded(manager, request);
 }
-
 }
 #endif
