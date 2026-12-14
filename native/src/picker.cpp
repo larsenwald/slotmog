@@ -617,6 +617,209 @@ void Tick(uint8_t* manager)
     }
 }
 
+// Mirror badges.
+// Uses the magic mirror marker in the "StatusIcon" Image every slot template already has. Animation layer so it cleans up.
+struct Badge
+{
+    void* icon = nullptr;
+    int slot = -1;
+    uint64_t chr = 0;
+};
+std::vector<Badge> badges;   // icons showing the mirror (retained)
+void* mirrorImage = nullptr; // retained, "MarkerSpecialItemMagicMirror"
+int badgeFrame = 0;
+int badgeStage = 0; // for the fault log
+
+// StaticResource lookup: app dictionary, then theme (+0x10 is the dictionary, vtable 6 TryGetValue(key, Ptr* out))
+void* FindResource(const char* key)
+{
+    for (Id id : {Id::NoesisAppResources, Id::NoesisThemeResources})
+    {
+        auto dict = At<uint8_t* (*)()>(id)();
+        if (!dict)
+            continue;
+        void* iface = dict + 0x10;
+        void* out = nullptr;
+        if (Virtual<bool (*)(void*, const char*, void**)>(iface, 6)(iface, key, &out) && out)
+            return out; // retained
+        Release(out);
+    }
+    return nullptr;
+}
+
+void ClearBadge(Badge& b)
+{
+    ClearAnimated(b.icon, Id::NoesisVisibilityDP);
+    ClearAnimated(b.icon, Id::NoesisImageSourceDP);
+    Release(b.icon);
+}
+
+void ClearBadges()
+{
+    for (auto& b : badges)
+        ClearBadge(b);
+    badges.clear();
+}
+
+// slot VM for this StatusIcon, null if it's some other one
+void* SlotVmAbove(void* icon)
+{
+    void* v = Parent(icon);
+    for (int depth = 0; v && depth < 6; ++depth, v = Parent(v))
+    {
+        void* dc = At<Getter>(Id::GetDataContext)(v);
+        if (dc && IsType(dc, "ls.VMEquipmentSlot"))
+            return dc;
+    }
+    return nullptr;
+}
+
+void FindAllNamed(void* v, const char* name, std::vector<void*>& out, int depth = 0)
+{
+    if (!v || depth > 80)
+        return;
+    const char* n = ElementName(v);
+    if (n && std::strcmp(n, name) == 0)
+    {
+        out.push_back(v);
+        return;
+    }
+    const uint32_t count = ChildCount(v);
+    for (uint32_t i = 0; i < count && i < 4096; ++i)
+        FindAllNamed(Child(v, i), name, out, depth + 1);
+}
+
+// off for now, value is set but the slot never redraws
+constexpr bool kBadges = false;
+
+void UpdateBadges(uint8_t* manager)
+{
+    if (!kBadges)
+        return;
+    if (++badgeFrame % 20)
+        return; // few times a second is enough
+    void* widget = nullptr;
+    if (void* root = ContentRoot(manager); root && IsType(root, "Grid"))
+    {
+        const uint32_t count = ChildCount(root);
+        for (uint32_t i = 0; i < count && i < 256 && !widget; ++i)
+        {
+            void* w = Child(root, i);
+            const char* name = w && IsType(w, "ls.UIWidget") ? ElementName(w) : nullptr;
+            if (name && std::strcmp(name, "CharacterPanel") == 0)
+                widget = w;
+        }
+    }
+    if (!widget)
+    {
+        ClearBadges();
+        return;
+    }
+    if (!mirrorImage)
+    {
+        mirrorImage = FindResource("MarkerSpecialItemMagicMirror");
+        if (!mirrorImage || !IsType(mirrorImage, "BitmapImage"))
+        {
+            log("picker: no mirror icon (%s), no badges", mirrorImage ? TypeName(mirrorImage) : "not found");
+            Release(mirrorImage);
+            mirrorImage = reinterpret_cast<void*>(1); // give up
+        }
+        else
+            log("picker: mirror marker %p", mirrorImage);
+    }
+    if (mirrorImage == reinterpret_cast<void*>(1))
+        return;
+    // slot VMs (VMEquipment.Helmet etc)
+    void* dc = At<Getter>(Id::GetDataContext)(widget);
+    Component player, character, equipment;
+    if (dc && IsType(dc, "gui::DCAlchemy"))
+        ReadComponent(dc, "CurrentPlayer", player);
+    if (player.ptr)
+        ReadComponent(player.ptr, "SelectedCharacter", character);
+    if (character.ptr)
+        ReadComponent(character.ptr, "Equipment", equipment);
+    if (!equipment.ptr || !IsType(equipment.ptr, "ls.VMEquipment"))
+    {
+        ClearBadges();
+        return;
+    }
+    struct SlotVm
+    {
+        void* vm;
+        int slot;
+    };
+    std::vector<SlotVm> slotVms;
+    for (int slot = 0; slot < 32; ++slot)
+    {
+        const char* name = SlotProperty(slot);
+        if (!name)
+            continue;
+        Component vm;
+        ReadComponent(equipment.ptr, name, vm);
+        if (vm.ptr)
+            slotVms.push_back({vm.ptr, slot}); // VM keeps them alive
+    }
+    badgeStage = 1;
+    std::vector<void*> icons;
+    FindAllNamed(widget, "StatusIcon", icons);
+    badgeStage = 2;
+    std::vector<Badge> want;
+    for (void* icon : icons)
+    {
+        void* vm = SlotVmAbove(icon);
+        if (!vm)
+            continue;
+        int slot = -1;
+        for (auto& sv : slotVms)
+            if (sv.vm == vm)
+                slot = sv.slot;
+        if (slot < 0)
+            continue; // rings, amulet, instrument etc
+        const uint64_t chr = Read<uint64_t>(vm, 0x120);
+        const bool look = cb.hasLook && cb.hasLook(chr, slot);
+        if (look)
+            want.push_back({icon, slot, chr});
+    }
+
+    badgeStage = 3;
+    // remove badges we don't need anymore
+    for (size_t i = 0; i < badges.size();)
+    {
+        bool keep = false;
+        for (auto& w : want)
+            if (w.icon == badges[i].icon && w.slot == badges[i].slot && w.chr == badges[i].chr)
+            {
+                keep = true;
+                break;
+            }
+        if (keep)
+        {
+            ++i;
+            continue;
+        }
+        ClearBadge(badges[i]);
+        badges.erase(badges.begin() + i);
+    }
+    for (auto& w : want)
+    {
+        bool have = false;
+        for (auto& b : badges)
+            if (b.icon == w.icon)
+            {
+                have = true;
+                break;
+            }
+        if (have)
+            continue;
+        badgeStage = 4;
+        SetAnimated(w.icon, Id::NoesisImageSourceDP, &mirrorImage); // address of the pointer again
+        badgeStage = 5;
+        SetAnimatedVisibility(w.icon, 0);
+        AddRef(w.icon);
+        badges.push_back(w);
+    }
+}
+
 // needs mx
 void UpdateInner(uint8_t* manager)
 {
@@ -629,6 +832,7 @@ void UpdateInner(uint8_t* manager)
     }
     if (session.active)
         Tick(manager);
+    UpdateBadges(manager);
 }
 
 // check the property names before writing to them. has to wait for the first update, they're registered in static init
@@ -673,15 +877,17 @@ void UpdateGuarded(uint8_t* manager)
     mx.lock();
     __try
     {
+        badgeStage = 0;
         UpdateInner(manager);
     }
     __except (faultAddress = (uintptr_t)GetExceptionInformation()->ExceptionRecord->ExceptionAddress,
               faultTarget = GetExceptionInformation()->ExceptionRecord->NumberParameters > 1 ? GetExceptionInformation()->ExceptionRecord->ExceptionInformation[1] : 0,
               EXCEPTION_EXECUTE_HANDLER)
     {
-        log("picker: native UI call faulted at %p (rva %llx) reading/writing %p; session dropped",
+        log("picker: CRASH badge stage %d at %p (rva %llx) address %p", badgeStage,
             (void*)faultAddress, (unsigned long long)(faultAddress - (uintptr_t)GetModuleHandleW(nullptr)), (void*)faultTarget);
         session.active = false; // leak them, safer
+        badges.clear();
     }
     mx.unlock();
 }
