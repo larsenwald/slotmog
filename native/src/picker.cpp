@@ -151,8 +151,8 @@ void* ValuePtr(void* object, Id dpId, uint32_t size)
     return dp ? getValueRaw(object, dp, size) : nullptr;
 }
 // We write to the animation layer so bindings and styles keep working underneath.
-// destination 1 overwrites the base value and the layout never hears about it, needs to be 2
-constexpr int Destination_Animation = 2; // 0 base value, 1 current value (written over the base), 2 animation (flag 8, value at +0x10)
+// Visibility reads back fine but the layout ignores it?? Text works. so no collapsed cells or badges yet
+constexpr int Destination_Animation = 1; // 2 also shows up but then ClearAnimation can't remove it
 void SetAnimated(void* object, Id dpId, const void* value)
 {
     void* dp = DP(dpId);
