@@ -1,22 +1,14 @@
+// Choose Appearance, done with the game's own equipment pop-out.
+//
+// Open() runs ShowAvailableEquipmentCommand for the slot, same as clicking it. Then on every widget update we
+//   - swap the header text
+//   - collapse cells that can't go on this slot
+//   - preview whatever cell the mouse is on
+// UseGameObject (clicking a cell) picks the look instead of equipping. Drag, right click and tooltips are off
+// while it's open. Everything gets put back when it closes or moves to another slot/character.
+// Don't hold on to Noesis pointers between updates unless they're retained in Session!!
 #include "picker.h"
 
-namespace picker
-{
-
-// TODO not usable until equip, drag and the context menu are blocked during a session
-bool Install(const Callbacks&)
-{
-    return false;
-}
-void Open(uint64_t, const char*, int) {}
-bool Active()
-{
-    return false;
-}
-
-}
-
-#ifndef SLOTMOG_RELEASE
 #include "game_addresses.h"
 #include "MinHook.h"
 #include <algorithm>
@@ -33,54 +25,19 @@ namespace
 
 using game_addresses::Id;
 using Getter = void* (*)(void*);
-using UpdateWidgets = void (*)(uint8_t*);
+using UpdateWidgets_t = void (*)(uint8_t*);
+using Execute_t = void (*)(void* self, void* param);
+using OpenToolTip_t = void (*)(void* controller);
+using GetValueRaw_t = void* (*)(void* object, void* dp, uint32_t size);
 
-struct Request
-{
-    uint64_t character;
-    int slot;
-    char uuid[37];
-};
+Callbacks cb{};
+Logger log = [](const char*, ...) {};
+bool installed = false;
+std::recursive_mutex mx; // mostly UI thread but Open() can come from anywhere
 
-Logger log;
-std::atomic<bool> installed;
-std::atomic<bool> pending;
-std::mutex requestMutex;
-Request latest{};
-#ifndef SLOTMOG_NOESIS_PROBE
-UpdateWidgets updateOriginal;
-#endif
-
-const char* SlotProperty(int slot)
-{
-    switch (slot)
-    {
-    case 0:
-        return "Helmet";
-    case 1:
-        return "Breast";
-    case 2:
-        return "Cloak";
-    case 3:
-        return "MeleeMainHand";
-    case 4:
-        return "MeleeOffHand";
-    case 5:
-        return "RangedMainHand";
-    case 6:
-        return "RangedOffHand";
-    case 9:
-        return "Boots";
-    case 10:
-        return "Gloves";
-    case 17:
-        return "VanityBody";
-    case 18:
-        return "VanityBoots";
-    default:
-        return nullptr;
-    }
-}
+UpdateWidgets_t updateOriginal;
+OpenToolTip_t openToolTipOriginal;
+GetValueRaw_t getValueRaw;
 
 template <class T>
 T At(Id id)
@@ -328,6 +285,73 @@ const char* SlotProperty(int slot)
     }
 }
 
+struct Request
+{
+    bool pending = false;
+    uint64_t chr = 0;
+    int slot = -1;
+    std::string uuid;
+};
+Request request;
+
+struct Session
+{
+    bool active = false;
+    uint64_t chr = 0;
+    int slot = -1;
+    std::string chrUuid;
+    int frames = 0;
+    bool shown = false; // we've actually seen it open on our slot
+    bool closeRequested = false;
+    void* slotVm = nullptr; // retained, ActiveEquipmentSlot while it's ours
+    void* header = nullptr; // retained
+    void* list = nullptr;   // retained
+    bool headerSet = false;
+    std::vector<void*> collapsed;       // retained, the ones we collapsed
+    std::vector<std::string> cellUuids; // cells from this update
+    std::string hovered;
+    void* useCommand = nullptr; // not retained, just for comparing
+    void* dragCommand = nullptr;
+    void* menuCommand = nullptr;
+};
+Session session;
+
+void ReleaseElements()
+{
+    for (void* c : session.collapsed)
+        Release(c);
+    session.collapsed.clear();
+    Release(session.header);
+    Release(session.list);
+    session.header = session.list = nullptr;
+}
+
+void RestoreSEH(void* const* cells, size_t count, void* header)
+{
+    __try
+    {
+        for (size_t i = 0; i < count; ++i)
+            ClearAnimated(cells[i], Id::NoesisVisibilityDP);
+        if (header)
+            ClearAnimated(header, Id::NoesisTextBlockTextDP);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        log("picker: crashed putting the popout back");
+    }
+}
+
+void End(const char* why)
+{
+    if (!session.active)
+        return;
+    if (!session.hovered.empty() && cb.preview)
+        cb.preview(session.chr, session.slot, nullptr);
+    RestoreSEH(session.collapsed.data(), session.collapsed.size(), session.headerSet ? session.header : nullptr);
+    ReleaseElements();
+    Release(session.slotVm);
+    log("picker: session ended (%s)", why);
+    session = {};
 }
 
 void* ContentRoot(uint8_t* manager)
@@ -337,144 +361,157 @@ void* ContentRoot(uint8_t* manager)
     return windows ? Read<void*>(windows, 0x2e8) : nullptr;
 }
 
-bool OpenFor(void* widget, const Request& request)
+// sheet widget showing this character
+struct Panel
 {
-    if (!IsType(widget, "ls.UIWidget"))
+    void* widget = nullptr;
+    void* dc = nullptr;
+    Component player, character, equipment;
+};
+bool FindPanel(uint8_t* manager, const std::string& uuid, Panel& out)
+{
+    void* root = ContentRoot(manager);
+    if (!root || !IsType(root, "Grid"))
         return false;
-    const char* name = At<const char* (*)(void*)>(Id::NoesisElementName)(widget);
-    if (!name || std::strcmp(name, "CharacterPanel") != 0)
-        return false;
-    void* dc = At<Getter>(Id::GetDataContext)(widget);
-    if (!IsType(dc, "gui::DCAlchemy"))
-        return false;
-
-    Component player, character, equipment, slot, command;
-    ReadComponent(dc, "CurrentPlayer", player);
-    ReadComponent(player.ptr, "SelectedCharacter", character);
-    const char* uuid = IsType(character.ptr, "ls.Character") ? UuidText(character.ptr) : nullptr;
-    if (!uuid || _stricmp(request.uuid, uuid) != 0)
-        return false;
-
-    ReadComponent(character.ptr, "Equipment", equipment);
-    const char* slotName = SlotProperty(request.slot);
-    if (IsType(equipment.ptr, "ls.VMEquipment"))
-        ReadComponent(equipment.ptr, slotName, slot);
-    ReadComponent(dc, "ShowAvailableEquipmentCommand", command);
-    auto commandType = *At<void**>(Id::NoesisICommandType);
-    auto callable = commandType && command.ptr
-                        ? At<void* (*)(void*, void*)>(Id::NoesisCast)(commandType, command.ptr)
-                        : nullptr;
-    if (!IsType(slot.ptr, "ls.VMEquipmentSlot") ||
-        Read<uint8_t>(slot.ptr, 0x48) != request.slot ||
-        Read<uint64_t>(slot.ptr, 0x120) != request.character || !callable ||
-        !Virtual<bool (*)(void*, void*)>(callable, 7)(callable, slot.ptr))
+    const uint32_t count = ChildCount(root);
+    for (uint32_t i = 0; i < count && i < 256; ++i)
     {
-        log("stockprobe: missing something (%s)", slotName);
+        void* w = Child(root, i);
+        if (!w || !IsType(w, "ls.UIWidget"))
+            continue;
+        const char* name = ElementName(w);
+        if (!name || std::strcmp(name, "CharacterPanel") != 0)
+            continue;
+        void* dc = At<Getter>(Id::GetDataContext)(w);
+        if (!IsType(dc, "gui::DCAlchemy"))
+            continue;
+        ReadComponent(dc, "CurrentPlayer", out.player);
+        ReadComponent(out.player.ptr, "SelectedCharacter", out.character);
+        if (!IsType(out.character.ptr, "ls.Character") || _stricmp(Uuid(out.character.ptr).c_str(), uuid.c_str()) != 0)
+            return false;
+        ReadComponent(out.character.ptr, "Equipment", out.equipment);
+        if (!IsType(out.equipment.ptr, "ls.VMEquipment"))
+            return false;
+        out.widget = w;
+        out.dc = dc;
         return true;
     }
+    return false;
+}
 
-    Virtual<void (*)(void*, void*)>(callable, 8)(callable, slot.ptr);
-    log("stockprobe: opened %s for %016llx", slotName, request.character);
+void* CommandInterface(void* dc, const char* name)
+{
+    Component command;
+    ReadComponent(dc, name, command);
+    return ICommand(command.ptr); // DC keeps it alive
+}
+
+struct ExecHook
+{
+    void* target = nullptr;
+    Execute_t original = nullptr;
+};
+ExecHook execHooks[4];
+
+// true: swallowed; caller holds mx
+bool HandleExecute(void* self, void* param)
+{
+    if (!session.active || !session.shown)
+        return false;
+    if (self == session.dragCommand || self == session.menuCommand)
+    {
+        // only block right click and drag on our cells, the rest of the sheet should still work
+        auto over = session.list ? static_cast<bool*>(ValuePtr(session.list, Id::NoesisIsMouseOverDP, 1)) : nullptr;
+        return over && *over;
+    }
+    if (self != session.useCommand || !param)
+        return false;
+    std::string uuid = IsType(param, "ls.VMItem") ? Uuid(param) : std::string();
+    if (uuid.empty())
+        return false;
+    bool ours = false;
+    for (auto& u : session.cellUuids)
+        if (u == uuid)
+        {
+            ours = true;
+            break;
+        }
+    if (!ours)
+    {
+        auto over = session.list ? static_cast<bool*>(ValuePtr(session.list, Id::NoesisIsMouseOverDP, 1)) : nullptr;
+        return over && *over;
+    }
     return true;
 }
-
-void RunStockProbe(uint8_t* manager, const Request& request)
+// lock by hand here, SEH doesn't run destructors with /EHsc so a lock_guard would stay locked
+bool HandleExecuteSEH(void* self, void* param)
 {
-    auto root = ContentRoot(manager);
-    auto children = IsType(root, "Grid") ? At<Getter>(Id::GetChildren)(root) : nullptr;
-    if (children)
-    {
-        auto list = static_cast<uint8_t*>(children) + 0x10;
-        int count = At<int (*)(void*)>(Id::CollectionCount)(list);
-        for (int i = 0; i < count; ++i)
-        {
-            Component widget;
-            At<void** (*)(void*, void**, int)>(Id::CollectionGet)(list, &widget.ptr, i);
-            if (OpenFor(widget.ptr, request))
-                return;
-        }
-    }
-    log("stockprobe: sheet not open");
-}
-
-void RunStockProbeGuarded(uint8_t* manager, const Request& request)
-{
+    bool swallowed = false;
+    mx.lock();
     __try
     {
-        RunStockProbe(manager, request);
+        swallowed = HandleExecute(self, param);
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
     {
-        installed.store(false);
-        log("stockprobe: crashed, off");
+        swallowed = false;
     }
+    mx.unlock();
+    return swallowed;
 }
-
-#ifndef SLOTMOG_NOESIS_PROBE
-void OnUpdateWidgets(uint8_t* manager)
+template <int N>
+void ExecuteHook(void* self, void* param)
 {
-    updateOriginal(manager);
-    UpdateStockProbe(manager);
+    if (HandleExecuteSEH(self, param))
+        return;
+    execHooks[N].original(self, param);
 }
-#endif
+const Execute_t execHookFns[4] = {&ExecuteHook<0>, &ExecuteHook<1>, &ExecuteHook<2>, &ExecuteHook<3>};
 
-}
-
-bool InstallStockProbe(Logger logger)
+void HookExecute(void* commandInterface)
 {
-    log = logger;
-    constexpr Id required[] = {
-        Id::UpdateWidgets, Id::GetChildren, Id::CollectionCount, Id::CollectionGet,
-        Id::GetDataContext, Id::GetTypeName, Id::NoesisElementName, Id::NoesisSymbol,
-        Id::NoesisFindDeclaredProperty, Id::NoesisICommandType, Id::NoesisCast};
-    for (Id id : required)
+    if (!commandInterface)
+        return;
+    void* fn = Virtual<void*>(commandInterface, 8);
+    for (auto& h : execHooks)
+        if (h.target == fn)
+            return;
+    for (int i = 0; i < 4; ++i)
     {
-        if (!game_addresses::Address(id))
+        if (execHooks[i].target)
+            continue;
+        if (MH_CreateHook(fn, reinterpret_cast<void*>(execHookFns[i]), reinterpret_cast<void**>(&execHooks[i].original)) == MH_OK &&
+            MH_EnableHook(fn) == MH_OK)
         {
-            log("stockprobe: signature missing");
-            return false;
+            execHooks[i].target = fn;
+            log("picker: command hook %d at %p", i, fn);
         }
+        else
+            log("picker: command hook failed at %p", fn);
+        return;
     }
-#ifndef SLOTMOG_NOESIS_PROBE
-    const MH_STATUS status = MH_CreateHook(At<void*>(Id::UpdateWidgets),
-                                           reinterpret_cast<void*>(&OnUpdateWidgets), reinterpret_cast<void**>(&updateOriginal));
-    if (status != MH_OK)
+}
+
+bool WithinSEH(void* controller, void* list)
+{
+    __try
     {
-        log("stockprobe: hook failed (%d)", static_cast<int>(status));
+        return IsWithin(Read<void*>(controller, 0xa8), list);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
         return false;
     }
-#endif
-    installed.store(true);
-    return true;
 }
 
-void RequestStockProbe(uint64_t character, const char* uuid, int slot)
+void OnOpenToolTip(void* controller)
 {
-    if (!installed.load() || !character || !uuid || std::strlen(uuid) != 36 || !SlotProperty(slot))
     {
-        log("stockprobe: bad uuid or slot");
-        return;
+        std::lock_guard<std::recursive_mutex> lk(mx);
+        if (session.active && session.list && WithinSEH(controller, session.list))
+            return; // we do the previews
     }
-    std::lock_guard<std::mutex> lock(requestMutex);
-    latest.character = character;
-    latest.slot = slot;
-    std::memcpy(latest.uuid, uuid, sizeof latest.uuid);
-    pending.store(true);
+    openToolTipOriginal(controller);
 }
 
-void UpdateStockProbe(uint8_t* manager)
-{
-    if (!pending.load())
-        return;
-    Request request;
-    {
-        std::lock_guard<std::mutex> lock(requestMutex);
-        if (!pending.exchange(false))
-            return;
-        request = latest;
-    }
-    if (installed.load())
-        RunStockProbeGuarded(manager, request);
 }
-}
-#endif

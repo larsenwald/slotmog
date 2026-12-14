@@ -19,28 +19,6 @@ namespace ui {
 
 std::mutex mx;
 std::vector<Action> actions;
-
-// what can go on what
-//   armour <-> camp clothes, boots <-> camp shoes
-//   main hand: any melee, no shields
-//   off hand: shield or 1H. shields need a real off hand item, there's nowhere to put one away
-//   ranged: any ranged, off hand only hand crossbows
-bool Fits(int slot, Candidate const& c, bool slotHasItem) {
-    auto group = [](int s) {
-        switch (s) { case 1: case 17: return 1; case 9: case 18: return 9; case 3: case 4: return 3; case 5: case 6: return 5; default: return s; }
-    };
-    if (group(slot) != group(c.slot)) return false;
-    constexpr uint32_t TwoHanded = 0x400;
-    bool twoHanded = c.weapon && (c.weaponFlags & TwoHanded);
-    switch (slot) {
-    case 3: return c.weapon;
-    case 4: return !twoHanded && (c.weapon || slotHasItem);
-    case 6: return c.weapon && !twoHanded;
-    default: return true;
-    }
-}
-
-
 #ifndef SLOTMOG_RELEASE
 Model model;
 bool expanded = false;
@@ -69,6 +47,26 @@ const char* SlotLabel(int s) {
     case 6: return "Ranged off hand"; case 9: return "Boots";     case 10: return "Gloves";
     case 17: return "Camp clothes"; case 18: return "Camp shoes";
     default: return "Slot";
+    }
+}
+
+// what can go on what
+//   armour <-> camp clothes, boots <-> camp shoes
+//   main hand: any melee, no shields
+//   off hand: shield or 1H. shields need a real off hand item, there's nowhere to put one away
+//   ranged: any ranged, off hand only hand crossbows
+bool FitsSlot(int slot, Candidate const& c, bool slotHasItem) {
+    auto group = [](int s) {
+        switch (s) { case 1: case 17: return 1; case 9: case 18: return 9; case 3: case 4: return 3; case 5: case 6: return 5; default: return s; }
+    };
+    if (group(slot) != group(c.slot)) return false;
+    constexpr uint32_t TwoHanded = 0x400;
+    bool twoHanded = c.weapon && (c.weaponFlags & TwoHanded);
+    switch (slot) {
+    case 3: return c.weapon;
+    case 4: return !twoHanded && (c.weapon || slotHasItem);
+    case 6: return c.weapon && !twoHanded;
+    default: return true;
     }
 }
 
@@ -196,7 +194,7 @@ void Draw(Model const& m) {
             int shown = 0;
             ImGui::Indent();
             for (auto const& c : m.cands) {
-                if (!Fits(s.slot, c, s.hasItem)) continue;
+                if (!FitsSlot(s.slot, c, s.hasItem)) continue;
                 shown++;
                 ImGui::PushID(shown);
                 if (ImGui::Selectable(c.name.empty() ? c.guid.c_str() : c.name.c_str())) { Push({ m.chr, s.slot, Action::Set, c.guid, c.name }); g_picking = -1; }
@@ -307,5 +305,6 @@ void Shutdown() {
 }
 #endif
 
+bool Fits(int slot, Candidate const& c, bool slotHasItem) { return FitsSlot(slot, c, slotHasItem); }
 
 }
