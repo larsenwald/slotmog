@@ -437,10 +437,7 @@ bool HandleExecute(void* self, void* param)
             break;
         }
     if (!ours)
-    {
-        auto over = session.list ? static_cast<bool*>(ValuePtr(session.list, Id::NoesisIsMouseOverDP, 1)) : nullptr;
-        return over && *over;
-    }
+        return false; // normal inventory, not ours
     return true;
 }
 // lock by hand here, SEH doesn't run destructors with /EHsc so a lock_guard would stay locked
@@ -614,6 +611,55 @@ void Tick(uint8_t* manager)
         NsString text = InlineString("Choose Appearance");
         SetAnimated(session.header, Id::NoesisTextBlockTextDP, &text);
         session.headerSet = true;
+    }
+
+    std::vector<void*> cells;
+    FindTyped(session.list, "ListBoxItem", cells);
+    session.cellUuids.clear();
+    std::string hovered;
+    for (void* cell : cells)
+    {
+        void* slotDc = At<Getter>(Id::GetDataContext)(cell);
+        if (!slotDc || !IsType(slotDc, "ls.VMInventorySlot"))
+            continue;
+        Component item;
+        ReadComponent(slotDc, "Object", item);
+        if (!item.ptr || !IsType(item.ptr, "ls.VMItem"))
+            continue;
+        std::string uuid = Uuid(item.ptr);
+        if (uuid.empty())
+            continue;
+        // cells get recycled, always check the current item
+        auto hiddenAt = std::find(session.collapsed.begin(), session.collapsed.end(), cell);
+        const bool hidden = hiddenAt != session.collapsed.end();
+        const bool allowed = !cb.allowed || cb.allowed(session.chr, session.slot, uuid.c_str());
+        if (!allowed)
+        {
+            if (!hidden)
+            {
+                SetAnimatedVisibility(cell, 2);
+                AddRef(cell);
+                session.collapsed.push_back(cell);
+            }
+            continue;
+        }
+        if (hidden)
+        {
+            ClearAnimated(cell, Id::NoesisVisibilityDP);
+            Release(cell);
+            session.collapsed.erase(hiddenAt);
+        }
+        session.cellUuids.push_back(uuid);
+        auto over = static_cast<bool*>(ValuePtr(cell, Id::NoesisIsMouseOverDP, 1));
+        if (over && *over)
+            hovered = uuid;
+    }
+    if (hovered != session.hovered)
+    {
+        log("picker: hover %s (%zu cells, %zu hidden)", hovered.empty() ? "(none)" : hovered.c_str(), session.cellUuids.size(), session.collapsed.size());
+        session.hovered = hovered;
+        if (cb.preview)
+            cb.preview(session.chr, session.slot, hovered.empty() ? nullptr : hovered.c_str());
     }
 }
 
