@@ -151,7 +151,8 @@ void* ValuePtr(void* object, Id dpId, uint32_t size)
     return dp ? getValueRaw(object, dp, size) : nullptr;
 }
 // We write to the animation layer so bindings and styles keep working underneath.
-// Visibility reads back fine but the layout ignores it?? Text works. so no collapsed cells or badges yet
+// ClearAnimation (vtable 18) takes it off again.
+
 constexpr int Destination_Animation = 1; // 2 also shows up but then ClearAnimation can't remove it
 void SetAnimated(void* object, Id dpId, const void* value)
 {
@@ -162,10 +163,17 @@ void SetAnimated(void* object, Id dpId, const void* value)
     Virtual<void (*)(void*, void*, void*, const void*, uint8_t, void*, void*, int)>(manager, 17)(
         manager, object, dp, value, 0, nullptr, nullptr, Destination_Animation);
 }
-// 0 Visible, 1 Hidden, 2 Collapsed
-void SetAnimatedVisibility(void* object, int visibility)
+// NOT the WPF order! Collapsed 0, Hidden 1, Visible 2 in this build
+enum Visibility : int
 {
-    SetAnimated(object, Id::NoesisVisibilityDP, &visibility);
+    Visibility_Collapsed = 0,
+    Visibility_Hidden = 1,
+    Visibility_Visible = 2
+};
+void SetAnimatedVisibility(void* object, Visibility visibility)
+{
+    int value = visibility;
+    SetAnimated(object, Id::NoesisVisibilityDP, &value);
 }
 void ClearAnimated(void* object, Id dpId)
 {
@@ -646,7 +654,7 @@ void Tick(uint8_t* manager)
         {
             if (!hidden)
             {
-                SetAnimatedVisibility(cell, 2);
+                SetAnimatedVisibility(cell, Visibility_Collapsed);
                 AddRef(cell);
                 session.collapsed.push_back(cell);
             }
@@ -702,10 +710,16 @@ void* FindResource(const char* key)
     return nullptr;
 }
 
+// reusing the status marker, needs resizing
+constexpr float kBadgeSize = 30.0f;             // slots are 88
+constexpr float kBadgeMargin[4] = {0, 5, 5, 0}; // l t r b
+constexpr int Stretch_Uniform = 2;              // None 0, Fill 1, Uniform 2
+
 void ClearBadge(Badge& b)
 {
-    ClearAnimated(b.icon, Id::NoesisVisibilityDP);
-    ClearAnimated(b.icon, Id::NoesisImageSourceDP);
+    for (Id id : {Id::NoesisVisibilityDP, Id::NoesisImageSourceDP, Id::NoesisWidthDP, Id::NoesisHeightDP,
+                  Id::NoesisMarginDP, Id::NoesisImageStretchDP})
+        ClearAnimated(b.icon, id);
     Release(b.icon);
 }
 
@@ -744,15 +758,10 @@ void FindAllNamed(void* v, const char* name, std::vector<void*>& out, int depth 
         FindAllNamed(Child(v, i), name, out, depth + 1);
 }
 
-// off for now, value is set but the slot never redraws
-constexpr bool kBadges = false;
+constexpr bool kBadges = true;
 
-void UpdateBadges(uint8_t* manager)
+void* CharacterPanelWidget(uint8_t* manager)
 {
-    if (!kBadges)
-        return;
-    if (++badgeFrame % 20)
-        return; // few times a second is enough
     void* widget = nullptr;
     if (void* root = ContentRoot(manager); root && IsType(root, "Grid"))
     {
@@ -765,6 +774,16 @@ void UpdateBadges(uint8_t* manager)
                 widget = w;
         }
     }
+    return widget;
+}
+
+void UpdateBadges(uint8_t* manager)
+{
+    if (!kBadges)
+        return;
+    if (++badgeFrame % 20)
+        return; // few times a second is enough
+    void* widget = CharacterPanelWidget(manager);
     if (!widget)
     {
         ClearBadges();
@@ -869,15 +888,72 @@ void UpdateBadges(uint8_t* manager)
         badgeStage = 4;
         SetAnimated(w.icon, Id::NoesisImageSourceDP, &mirrorImage); // address of the pointer again
         badgeStage = 5;
-        SetAnimatedVisibility(w.icon, 0);
+        SetAnimated(w.icon, Id::NoesisWidthDP, &kBadgeSize);
+        SetAnimated(w.icon, Id::NoesisHeightDP, &kBadgeSize);
+        SetAnimated(w.icon, Id::NoesisMarginDP, kBadgeMargin);
+        SetAnimated(w.icon, Id::NoesisImageStretchDP, &Stretch_Uniform);
+        SetAnimatedVisibility(w.icon, Visibility_Visible);
         AddRef(w.icon);
         badges.push_back(w);
     }
 }
 
+#ifndef SLOTMOG_RELEASE
+struct DevVis
+{
+    bool pending = false;
+    std::string name;
+    int value = 0;
+    uintptr_t dpStatic = 0;
+} devVis;
+void* CharacterPanelWidget(uint8_t* manager);
+
+void DevVisibilityNow(uint8_t* manager)
+{
+    devVis.pending = false;
+    void* widget = CharacterPanelWidget(manager);
+    if (!widget)
+    {
+        log("picker: vis: no CharacterPanel");
+        return;
+    }
+    std::vector<void*> found;
+    FindAllNamed(widget, devVis.name.c_str(), found);
+    if (devVis.dpStatic)
+    { // dev: hexdump
+        void* dp = *reinterpret_cast<void**>(devVis.dpStatic - 0x140000000 + (uintptr_t)GetModuleHandleW(nullptr));
+        if (!found.empty() && dp)
+        {
+            auto b = static_cast<uint8_t*>(getValueRaw(found[0], dp, devVis.value));
+            char hex[200] = {};
+            for (int i = 0; b && i < devVis.value && i < 32; ++i)
+                sprintf(hex + i * 3, "%02x ", b[i]);
+            log("picker: dp %s (name sym %u) on %s: %s", devVis.name.c_str(), Read<uint32_t>(dp, 0x10), TypeName(found[0]), hex);
+        }
+        devVis.dpStatic = 0;
+        return;
+    }
+    for (void* e : found)
+    {
+        if (devVis.value < 0)
+            ClearAnimated(e, Id::NoesisVisibilityDP);
+        else
+            SetAnimatedVisibility(e, static_cast<Visibility>(devVis.value));
+        auto v = static_cast<int*>(ValuePtr(e, Id::NoesisVisibilityDP, 4));
+        log("picker: vis %s %p (%s) -> %d, reads %d", devVis.name.c_str(), e, TypeName(e), devVis.value, v ? *v : -99);
+    }
+    log("picker: vis %s: %zu found", devVis.name.c_str(), found.size());
+}
+
+#endif
+
 // needs mx
 void UpdateInner(uint8_t* manager)
 {
+#ifndef SLOTMOG_RELEASE
+    if (devVis.pending)
+        DevVisibilityNow(manager);
+#endif
     if (request.pending)
     {
         Request r = request;
@@ -898,7 +974,7 @@ bool VerifyProperties()
         Id id;
         const char* name;
     } dps[] = {
-        {Id::NoesisIsMouseOverDP, "IsMouseOver"}, {Id::NoesisTextBlockTextDP, "Text"}, {Id::NoesisVisibilityDP, "Visibility"}, {Id::NoesisImageSourceDP, "Source"}};
+        {Id::NoesisIsMouseOverDP, "IsMouseOver"}, {Id::NoesisTextBlockTextDP, "Text"}, {Id::NoesisVisibilityDP, "Visibility"}, {Id::NoesisImageSourceDP, "Source"}, {Id::NoesisWidthDP, "Width"}, {Id::NoesisHeightDP, "Height"}, {Id::NoesisMarginDP, "Margin"}, {Id::NoesisImageStretchDP, "Stretch"}};
     for (auto& d : dps)
     {
         void* dp = DP(d.id);
@@ -966,7 +1042,8 @@ bool Install(const Callbacks& callbacks, Logger logger)
         Id::UpdateWidgets, Id::GetChildren, Id::CollectionCount, Id::CollectionGet, Id::GetDataContext, Id::GetTypeName,
         Id::NoesisElementName, Id::NoesisSymbol, Id::NoesisFindDeclaredProperty, Id::NoesisICommandType, Id::NoesisCast,
         Id::NoesisIsMouseOverDP, Id::NoesisTextBlockTextDP, Id::NoesisVisibilityDP, Id::NoesisOpenToolTip,
-        Id::NoesisImageSourceDP, Id::NoesisAppResources, Id::NoesisThemeResources};
+        Id::NoesisImageSourceDP, Id::NoesisAppResources, Id::NoesisThemeResources, Id::NoesisWidthDP, Id::NoesisHeightDP,
+        Id::NoesisMarginDP, Id::NoesisImageStretchDP};
     for (Id id : required)
         if (!game_addresses::Address(id))
         {
@@ -1031,5 +1108,24 @@ void Update(uint8_t* manager)
     if (installed)
         UpdateGuarded(manager);
 }
+
+#ifndef SLOTMOG_RELEASE
+void DevVisibility(const char* name, int value)
+{
+    std::lock_guard<std::recursive_mutex> lk(mx);
+    devVis.pending = true;
+    devVis.name = name;
+    devVis.value = value;
+    devVis.dpStatic = 0;
+}
+void DevReadProperty(uintptr_t dpStatic, const char* name, int size)
+{
+    std::lock_guard<std::recursive_mutex> lk(mx);
+    devVis.pending = true;
+    devVis.name = name;
+    devVis.value = size;
+    devVis.dpStatic = dpStatic;
+}
+#endif
 
 }

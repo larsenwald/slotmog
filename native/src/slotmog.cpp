@@ -1624,6 +1624,8 @@ void __fastcall hk_ReloadProc(uint8_t* system, void** worldRef) {
             else if (c.op == "noesisvisible") noesis_probe::RequestVisible(true);
             else if (c.op == "noesishide") noesis_probe::RequestVisible(false);
 #endif
+            else if (c.op == "vis" && guid[0]) picker::DevVisibility(guid, slot);
+            else if (c.op == "dp" && guid[0]) picker::DevReadProperty((uintptr_t)c.h, guid, slot);
             else if (c.op == "mem") { Log("mem %016llx (base %p):", c.h, (void*)g_base); MemSEH(c.h, slot > 0 ? slot : 0x24); }
             else if (c.op == "preview" && slot >= 0) SetPreview(c.h, slot, 0, guid[0] == '-' ? std::string() : std::string(guid));
             else if (c.op == "choose" && slot >= 0 && guid[0]) ChooseItem(c.h, slot, 0, guid);
