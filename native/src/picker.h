@@ -1,4 +1,6 @@
 #pragma once
+// Choose Appearance in the game's equipment pop-out. Hover previews, click applies (doesn't equip),
+// Esc or clicking away cancels. All UI thread.
 
 #include <cstdint>
 
@@ -14,16 +16,11 @@ struct Callbacks
     bool (*hasLook)(uint64_t characterHandle, int slot);
 };
 
-bool Install(const Callbacks&);
-void Open(uint64_t characterHandle, const char* characterUuid, int slot);
-bool Active();
-
-#ifndef SLOTMOG_RELEASE
-// just opens the normal pop-out so we can look at it
 using Logger = void (*)(const char*, ...);
-bool InstallStockProbe(Logger);
-void RequestStockProbe(uint64_t characterHandle, const char* characterUuid, int slot);
-void UpdateStockProbe(uint8_t* manager);
-#endif
+bool Install(const Callbacks&, Logger);                                   // MinHook has to be initialised, caller enables hooks. false = feature off
+void Open(uint64_t characterHandle, const char* characterUuid, int slot); // any thread
+bool Active();
+bool Usable();                       // installed and the property check didn't fail
+void Update(uint8_t* widgetManager); // probe build calls this too
 
 }

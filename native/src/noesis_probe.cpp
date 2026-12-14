@@ -243,7 +243,7 @@ void ApplyVisibleRequest(void* grid, Request request)
 void OnUpdateWidgets(uint8_t* manager)
 {
     updateOriginal(manager);
-    picker::UpdateStockProbe(manager);
+    picker::Update(manager);
     const auto request = visibleRequest.exchange(Request::None);
     if (request == Request::None)
         return;

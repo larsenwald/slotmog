@@ -514,4 +514,261 @@ void OnOpenToolTip(void* controller)
     openToolTipOriginal(controller);
 }
 
+void StartRequested(uint8_t* manager, const Request& r)
+{
+    Panel p;
+    if (!FindPanel(manager, r.uuid, p))
+    {
+        log("picker: no open character sheet for %016llx", r.chr);
+        return;
+    }
+    const char* slotName = SlotProperty(r.slot);
+    Component slotVm;
+    if (slotName)
+        ReadComponent(p.equipment.ptr, slotName, slotVm);
+    if (!IsType(slotVm.ptr, "ls.VMEquipmentSlot"))
+    {
+        log("picker: slot %d has no pop-out", r.slot);
+        return;
+    }
+    // already open on this slot, running it again would close it
+    Component active, props;
+    ReadComponent(p.character.ptr, "PlayerCharacterProperties", props);
+    ReadComponent(props.ptr, "ActiveEquipmentSlot", active);
+    if (active.ptr != slotVm.ptr)
+        ExecuteCommand(p.dc, "ShowAvailableEquipmentCommand", slotVm.ptr);
+    session.active = true;
+    session.chr = r.chr;
+    session.slot = r.slot;
+    session.chrUuid = r.uuid;
+    session.slotVm = slotVm.ptr;
+    AddRef(slotVm.ptr);
+    session.useCommand = CommandInterface(p.dc, "UseGameObject");
+    session.dragCommand = CommandInterface(p.dc, "DragInventoryCommand");
+    session.menuCommand = CommandInterface(p.dc, "ContextActionMenuFill");
+    HookExecute(session.useCommand);
+    HookExecute(session.dragCommand);
+    HookExecute(session.menuCommand);
+    log("picker: session for slot %d of %016llx (use %p drag %p menu %p)", r.slot, r.chr, session.useCommand, session.dragCommand, session.menuCommand);
+}
+
+bool Attached(void* element, void* widget)
+{
+    return element && IsWithin(element, widget);
+}
+
+void FindElements(void* widget)
+{
+    ReleaseElements();
+    session.header = FindNamed(widget, "EquipmentFilterHeader");
+    AddRef(session.header);
+    session.list = FindNamed(widget, "PopOutInventoryHolder");
+    AddRef(session.list);
+}
+
+void Tick(uint8_t* manager)
+{
+    session.frames++;
+    Panel p;
+    if (!FindPanel(manager, session.chrUuid, p))
+    {
+        End("sheet closed or another character");
+        return;
+    }
+    if (session.closeRequested)
+    {
+        ExecuteCommand(p.dc, "HideAvailableEquipmentCommand", p.equipment.ptr);
+        End("look chosen");
+        return;
+    }
+    if (!Attached(session.list, p.widget) || !Attached(session.header, p.widget))
+    {
+        if (session.header || session.list)
+        {
+            End("pop-out rebuilt");
+            return;
+        } // ours are gone with it
+        FindElements(p.widget);
+    }
+    if (!session.list || !session.header)
+    {
+        if (session.frames > 60)
+            End("pop-out not found");
+        return;
+    }
+    Component props, active;
+    ReadComponent(p.character.ptr, "PlayerCharacterProperties", props);
+    ReadComponent(props.ptr, "ActiveEquipmentSlot", active);
+    // only our slot's VM while it's showing it, null when closed
+    const bool showing = active.ptr == session.slotVm;
+    if (!showing)
+    {
+        if (session.shown || session.frames > 60)
+            End(session.shown ? "pop-out closed" : "pop-out never showed");
+        return;
+    }
+    session.shown = true;
+
+    if (!session.headerSet)
+    {
+        NsString text = InlineString("Choose Appearance");
+        SetAnimated(session.header, Id::NoesisTextBlockTextDP, &text);
+        session.headerSet = true;
+    }
+}
+
+// needs mx
+void UpdateInner(uint8_t* manager)
+{
+    if (request.pending)
+    {
+        Request r = request;
+        request.pending = false;
+        End("another slot");
+        StartRequested(manager, r);
+    }
+    if (session.active)
+        Tick(manager);
+}
+
+// check the property names before writing to them. has to wait for the first update, they're registered in static init
+bool VerifyProperties()
+{
+    struct
+    {
+        Id id;
+        const char* name;
+    } dps[] = {
+        {Id::NoesisIsMouseOverDP, "IsMouseOver"}, {Id::NoesisTextBlockTextDP, "Text"}, {Id::NoesisVisibilityDP, "Visibility"}, {Id::NoesisImageSourceDP, "Source"}};
+    for (auto& d : dps)
+    {
+        void* dp = DP(d.id);
+        if (!dp || Read<uint32_t>(dp, 0x10) != At<uint32_t (*)(const char*)>(Id::NoesisSymbol)(d.name))
+        {
+            log("picker: %s isn't where it should be, picker off", d.name);
+            return false;
+        }
+    }
+    return true;
+}
+
+int verified = 0; // 0 dunno, 1 good, -1 bad
+uintptr_t faultAddress = 0, faultTarget = 0;
+
+void UpdateGuarded(uint8_t* manager)
+{
+    if (verified == 0)
+    {
+        __try
+        {
+            verified = VerifyProperties() ? 1 : -1;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            verified = -1;
+        }
+    }
+    if (verified < 0)
+        return;
+    mx.lock();
+    __try
+    {
+        UpdateInner(manager);
+    }
+    __except (faultAddress = (uintptr_t)GetExceptionInformation()->ExceptionRecord->ExceptionAddress,
+              faultTarget = GetExceptionInformation()->ExceptionRecord->NumberParameters > 1 ? GetExceptionInformation()->ExceptionRecord->ExceptionInformation[1] : 0,
+              EXCEPTION_EXECUTE_HANDLER)
+    {
+        log("picker: native UI call faulted at %p (rva %llx) reading/writing %p; session dropped",
+            (void*)faultAddress, (unsigned long long)(faultAddress - (uintptr_t)GetModuleHandleW(nullptr)), (void*)faultTarget);
+        session.active = false; // leak them, safer
+    }
+    mx.unlock();
+}
+
+#ifndef SLOTMOG_NOESIS_PROBE
+void OnUpdateWidgets(uint8_t* manager)
+{
+    updateOriginal(manager);
+    Update(manager);
+}
+#endif
+
+}
+
+bool Install(const Callbacks& callbacks, Logger logger)
+{
+    cb = callbacks;
+    if (logger)
+        log = logger;
+    constexpr Id required[] = {
+        Id::UpdateWidgets, Id::GetChildren, Id::CollectionCount, Id::CollectionGet, Id::GetDataContext, Id::GetTypeName,
+        Id::NoesisElementName, Id::NoesisSymbol, Id::NoesisFindDeclaredProperty, Id::NoesisICommandType, Id::NoesisCast,
+        Id::NoesisIsMouseOverDP, Id::NoesisTextBlockTextDP, Id::NoesisVisibilityDP, Id::NoesisOpenToolTip,
+        Id::NoesisImageSourceDP, Id::NoesisAppResources, Id::NoesisThemeResources};
+    for (Id id : required)
+        if (!game_addresses::Address(id))
+        {
+            log("picker: signature missing");
+            return false;
+        }
+    // raw value getter, it's the call in FrameworkElement::GetDataContext
+    auto dcGetter = At<uint8_t*>(Id::GetDataContext);
+    if (dcGetter[0x18] != 0xE8)
+    {
+        log("picker: unexpected GetDataContext body");
+        return false;
+    }
+    int32_t rel;
+    std::memcpy(&rel, dcGetter + 0x19, sizeof rel);
+    getValueRaw = reinterpret_cast<GetValueRaw_t>(dcGetter + 0x1d + rel);
+    if (MH_CreateHook(At<void*>(Id::NoesisOpenToolTip), reinterpret_cast<void*>(&OnOpenToolTip),
+                      reinterpret_cast<void**>(&openToolTipOriginal)) != MH_OK)
+    {
+        log("picker: tooltip hook failed");
+        return false;
+    }
+#ifndef SLOTMOG_NOESIS_PROBE
+    if (MH_CreateHook(At<void*>(Id::UpdateWidgets), reinterpret_cast<void*>(&OnUpdateWidgets),
+                      reinterpret_cast<void**>(&updateOriginal)) != MH_OK)
+    {
+        log("picker: widget update hook failed");
+        return false;
+    }
+#endif
+    installed = true;
+    log("picker: installed");
+    return true;
+}
+
+void Open(uint64_t chr, const char* uuid, int slot)
+{
+    if (!installed || !uuid || std::strlen(uuid) != 36 || !SlotProperty(slot))
+    {
+        log("picker: can't open slot %d", slot);
+        return;
+    }
+    std::lock_guard<std::recursive_mutex> lk(mx);
+    request.pending = true;
+    request.chr = chr;
+    request.slot = slot;
+    request.uuid = uuid;
+}
+
+bool Active()
+{
+    std::lock_guard<std::recursive_mutex> lk(mx);
+    return session.active;
+}
+bool Usable()
+{
+    return installed && verified >= 0;
+}
+
+void Update(uint8_t* manager)
+{
+    if (installed)
+        UpdateGuarded(manager);
+}
+
 }

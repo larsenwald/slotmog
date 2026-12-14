@@ -21,13 +21,13 @@ struct Action { enum Kind { Set, Clear, Hide, Show, Preview, Choose }; uint64_t 
 
 extern std::mutex mx;
 extern std::vector<Action> actions;
+// see ui.cpp
+bool Fits(int slot, Candidate const& c, bool slotHasItem);
 #ifndef SLOTMOG_RELEASE
 extern Model model;
 extern bool expanded;
 struct PickRequest { uint64_t chr = 0; int slot = -1; };
 extern PickRequest pickRequest;
-// see ui.cpp
-bool Fits(int slot, Candidate const& c, bool slotHasItem);
 
 using LogFn = void (*)(const char*, ...);
 bool Install(LogFn log, std::wstring const& dir);   // MinHook first, caller enables

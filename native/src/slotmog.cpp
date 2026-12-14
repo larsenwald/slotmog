@@ -367,21 +367,11 @@ bool PickerCharacterUuid(uint64_t chr, char (&text)[37]) {
     return true;
 }
 
-// picker callbacks, stubs for now
-void PickerPreview(uint64_t chr, int slot, const char* itemUuid) {
-    Log("picker: preview %016llx slot %d item %s", chr, slot, itemUuid ? itemUuid : "(clear)");
-}
-void PickerChoose(uint64_t chr, int slot, const char* itemUuid) {
-    Log("picker: choose %016llx slot %d item %s", chr, slot, itemUuid);
-}
-bool PickerAllowed(uint64_t chr, int slot, const char* itemUuid) {
-    Log("picker: allowed %016llx slot %d item %s", chr, slot, itemUuid);
-    return true;
-}
-bool PickerHasLook(uint64_t chr, int slot) {
-    Log("picker: has look %016llx slot %d", chr, slot);
-    return false;
-}
+// picker callbacks are further down, see PickerPreview
+void PickerPreview(uint64_t chr, int slot, uint64_t item, const char* uuid);
+void PickerChoose(uint64_t chr, int slot, uint64_t item, const char* uuid);
+bool PickerAllowed(uint64_t chr, int slot, uint64_t item, const char* uuid);
+bool PickerHasLook(uint64_t chr, int slot);
 
 bool ResolveLookSEH(Look& l);
 
@@ -866,7 +856,10 @@ std::string LookIdOf(CarriedItem const& c) {
 }
 
 std::map<Guid, uint64_t> LiveCharacters();
-bool CollectInventorySEH(uint64_t chr, std::vector<CarriedItem>& items);
+bool CollectInventorySEH(uint64_t chr, std::vector<CarriedItem>& items) {
+    __try { CollectInventory(chr, items, 0); return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { Log("inventory read: exception"); return false; }
+}
 bool MayEdit(uint64_t chr);
 
 // by handle, otherwise by uuid in anyone's inventory we can dress
@@ -942,6 +935,12 @@ void PickerChoose(uint64_t chr, int slot, uint64_t item, const char* uuid) {
     std::lock_guard<std::mutex> lk(ui::mx);
     ui::Action a; a.chr = chr; a.slot = slot; a.kind = ui::Action::Choose; a.item = item; a.guid = uuid ? uuid : "";
     ui::actions.push_back(std::move(a));
+}
+
+bool PickerHasLook(uint64_t chr, int slot) {
+    std::lock_guard<std::recursive_mutex> lk(g_mx);
+    Guid g;
+    return UuidOf(chr, g) && g_slots.count({ g, slot }) > 0;
 }
 
 bool PickerAllowed(uint64_t chr, int slot, uint64_t item, const char* uuid) {
@@ -1151,11 +1150,6 @@ void ReloadCharacterSEH(uint8_t* system, void** worldRef, uint64_t* h) {
 }
 
 #ifndef SLOTMOG_RELEASE
-bool CollectInventorySEH(uint64_t chr, std::vector<CarriedItem>& items) {
-    __try { CollectInventory(chr, items, 0); return true; }
-    __except (EXCEPTION_EXECUTE_HANDLER) { Log("inventory read: exception"); return false; }
-}
-
 void InvDump(uint64_t chr) {
     std::vector<CarriedItem> items;
     CollectInventorySEH(chr, items);
@@ -1277,7 +1271,7 @@ bool IsPanelSlot(int slot);
 
 bool CanChangeAppearance() {
 #ifdef SLOTMOG_RELEASE
-    return g_pickerInstalled;
+    return g_pickerInstalled && picker::Usable();
 #else
     return true;
 #endif
@@ -1417,7 +1411,7 @@ const int kPanelSlots[] = { 0, 2, 1, 10, 9, 17, 18, 3, 4, 5, 6 };
 bool IsPanelSlot(int slot) { for (int s : kPanelSlots) if (s == slot) return true; return false; }
 
 void RequestPicker(MenuTarget target) {
-    if (g_pickerInstalled) {
+    if (g_pickerInstalled && picker::Usable()) {
         char uuid[37];
         if (PickerCharacterUuid(target.chr, uuid)) picker::Open(target.chr, uuid, target.slot);
         else Log("picker: no UUID for character %016llx", target.chr);
@@ -1620,8 +1614,7 @@ void __fastcall hk_ReloadProc(uint8_t* system, void** worldRef) {
                 char uuid[37];
                 if (!IsPanelSlot(slot) || !MayEdit(c.h) || !PickerCharacterUuid(c.h, uuid))
                     Log("picker: bad character or slot");
-                else if (g_pickerInstalled) picker::Open(c.h, uuid, slot);
-                else picker::RequestStockProbe(c.h, uuid, slot);
+                else picker::Open(c.h, uuid, slot);
             }
 #if defined(SLOTMOG_NOESIS_PROBE) && !defined(SLOTMOG_RELEASE)
             else if (c.op == "noesisprobe") noesis_probe::Arm();
@@ -1718,10 +1711,9 @@ DWORD WINAPI Init(LPVOID) {
     }
     if (!net_sync::Install({ &CaptureLooks, &ApplyHostList, &ApplyPeerOp, &EditableBy, &ApplyEditable, &Log }, g_dir))
         Log("net: co-op sync unavailable");
-    g_pickerInstalled = picker::Install({ &PickerPreview, &PickerChoose, &PickerAllowed, &PickerHasLook });
+    g_pickerInstalled = picker::Install({ nullptr, nullptr, nullptr, &PickerHasLook }, &Log);
 #ifndef SLOTMOG_RELEASE
     ui::Install(&Log, g_dir);
-    picker::InstallStockProbe(&Log);
 #endif
 #if defined(SLOTMOG_NOESIS_PROBE) && !defined(SLOTMOG_RELEASE)
     noesis_probe::Install(&Log);
