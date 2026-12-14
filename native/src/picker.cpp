@@ -438,6 +438,15 @@ bool HandleExecute(void* self, void* param)
         }
     if (!ours)
         return false; // normal inventory, not ours
+    if (!session.hovered.empty() && cb.preview)
+    {
+        cb.preview(session.chr, session.slot, nullptr);
+        session.hovered.clear();
+    }
+    log("picker: choose %s for slot %d of %016llx", uuid.c_str(), session.slot, session.chr);
+    if (cb.choose)
+        cb.choose(session.chr, session.slot, uuid.c_str());
+    session.closeRequested = true;
     return true;
 }
 // lock by hand here, SEH doesn't run destructors with /EHsc so a lock_guard would stay locked

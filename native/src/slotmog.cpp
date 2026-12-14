@@ -373,6 +373,7 @@ void PickerChoose(uint64_t chr, int slot, uint64_t item, const char* uuid);
 bool PickerAllowed(uint64_t chr, int slot, uint64_t item, const char* uuid);
 bool PickerHasLook(uint64_t chr, int slot);
 void PickerPreviewCb(uint64_t chr, int slot, const char* uuid) { PickerPreview(chr, slot, 0, uuid); }
+void PickerChooseCb(uint64_t chr, int slot, const char* uuid) { PickerChoose(chr, slot, 0, uuid); }
 bool PickerAllowedCb(uint64_t chr, int slot, const char* uuid) { return PickerAllowed(chr, slot, 0, uuid); }
 
 bool ResolveLookSEH(Look& l);
@@ -1713,7 +1714,7 @@ DWORD WINAPI Init(LPVOID) {
     }
     if (!net_sync::Install({ &CaptureLooks, &ApplyHostList, &ApplyPeerOp, &EditableBy, &ApplyEditable, &Log }, g_dir))
         Log("net: co-op sync unavailable");
-    g_pickerInstalled = picker::Install({ &PickerPreviewCb, nullptr, &PickerAllowedCb, &PickerHasLook }, &Log);
+    g_pickerInstalled = picker::Install({ &PickerPreviewCb, &PickerChooseCb, &PickerAllowedCb, &PickerHasLook }, &Log);
 #ifndef SLOTMOG_RELEASE
     ui::Install(&Log, g_dir);
 #endif
