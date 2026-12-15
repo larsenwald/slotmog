@@ -16,6 +16,7 @@
 #include <mutex>
 #include <string>
 #include <map>
+#include <set>
 #include <vector>
 #include <windows.h>
 
@@ -338,7 +339,7 @@ struct Session
     void* useCommand = nullptr;              // not retained, just for comparing
     void* dragCommand = nullptr;
     void* menuCommand = nullptr;
-    bool chestsTried = false;
+    bool sourceBuilt = false;
     void* itemsSource = nullptr; // retained, our own list
 };
 Session session;
@@ -435,7 +436,6 @@ bool FindPanel(uint8_t* manager, const std::string& uuid, Panel& out)
     return false;
 }
 
-// Camp chests.
 // Collections: interface at +0x10 has Get (retained out), Add (vtable 8) and Count
 void* ListItem(void* list, int i)
 {
@@ -465,75 +465,71 @@ void* NewListLike(void* model)
     return p;
 }
 
-// Chest items that fit, added after the normal cells in our own list. Can't add them to the game's list, it filters them out
-void AddCampChests(Panel& p)
+// Our own item list for the pop-out: party inventory, bags and camp chests that fit the slot.
+// The game's list is filtered by slot type and right after opening it can still have the whole inventory in it.
+void AddSlots(void* inventory, std::vector<void*>& out, std::set<std::string>& seen)
+{
+    Component slots;
+    if (inventory && IsType(inventory, "ls.VMInventory"))
+        ReadComponent(inventory, "Slots", slots);
+    for (int k = 0, n = ListSize(slots.ptr); k < n; ++k)
+    {
+        void* slot = ListItem(slots.ptr, k);
+        Component item;
+        if (slot && IsType(slot, "ls.VMInventorySlot"))
+            ReadComponent(slot, "Object", item);
+        std::string uuid = item.ptr && IsType(item.ptr, "ls.VMItem") ? Uuid(item.ptr) : std::string();
+        const uint64_t handle = uuid.empty() || seen.count(uuid) ? 0 : ItemHandle(item.ptr);
+        if (handle && cb.allowed && cb.allowed(session.chr, session.slot, handle, uuid.c_str()))
+        {
+            session.handles[uuid] = handle;
+            seen.insert(uuid);
+            out.push_back(slot);
+        }
+        else
+            Release(slot);
+    }
+}
+// owner.Inventories
+void AddInventories(void* owner, std::vector<void*>& out, std::set<std::string>& seen)
+{
+    Component inventories;
+    if (owner)
+        ReadComponent(owner, "Inventories", inventories);
+    for (int j = 0, m = ListSize(inventories.ptr); j < m; ++j)
+    {
+        void* inv = ListItem(inventories.ptr, j);
+        AddSlots(inv, out, seen);
+        Release(inv);
+    }
+}
+
+void BuildSourceList(Panel& p)
 {
     auto source = static_cast<void**>(ValuePtr(session.list, ItemsSourceDP, 8));
-    void* vanilla = source ? *source : nullptr;
+    void* vanilla = source ? *source : nullptr; // just need its class
     if (!vanilla)
         return;
-    const int count = ListSize(vanilla);
-    if (count == 0 && session.frames < 30)
-        return; // let the pop-out fill first (an empty list is fine later)
-    session.chestsTried = true;
-    Component uiData, chests;
+    session.sourceBuilt = true;
+    std::vector<void*> slots; // retained
+    std::set<std::string> seen;
+    Component party, uiData, chests;
+    ReadComponent(p.player.ptr, "PartyInventory", party);
+    AddSlots(party.ptr, slots, seen);
+    AddInventories(p.character.ptr, slots, seen);
+    const size_t carried = slots.size();
     ReadComponent(p.player.ptr, "UIData", uiData);
-    ReadComponent(uiData.ptr, "CampChests", chests);
-    std::vector<void*> extra; // retained chest slots
+    if (uiData.ptr)
+        ReadComponent(uiData.ptr, "CampChests", chests);
     for (int i = 0, n = ListSize(chests.ptr); i < n; ++i)
     {
         void* chest = ListItem(chests.ptr, i);
-        Component inventories;
-        ReadComponent(chest, "Inventories", inventories);
-        for (int j = 0, m = ListSize(inventories.ptr); j < m; ++j)
-        {
-            void* inv = ListItem(inventories.ptr, j);
-            Component slots;
-            if (inv && IsType(inv, "ls.VMInventory"))
-                ReadComponent(inv, "Slots", slots);
-            for (int k = 0, o = ListSize(slots.ptr); k < o; ++k)
-            {
-                void* slot = ListItem(slots.ptr, k);
-                Component item;
-                if (slot && IsType(slot, "ls.VMInventorySlot"))
-                    ReadComponent(slot, "Object", item);
-                std::string uuid = item.ptr && IsType(item.ptr, "ls.VMItem") ? Uuid(item.ptr) : std::string();
-                const uint64_t handle = uuid.empty() ? 0 : ItemHandle(item.ptr);
-                if (!uuid.empty() && handle && cb.allowed && cb.allowed(session.chr, session.slot, handle, uuid.c_str()))
-                {
-                    session.handles[uuid] = handle;
-                    extra.push_back(slot);
-                }
-                else
-                    Release(slot);
-            }
-            Release(inv);
-        }
+        AddInventories(chest, slots, seen);
         Release(chest);
     }
-    if (extra.empty())
-        return;
     void* list = NewListLike(vanilla);
     bool ok = list != nullptr;
-    // right after opening the list can be the whole inventory incl. empty slots, those showed up as blank cells
-    for (int i = 0; ok && i < count; ++i)
-    {
-        void* cell = ListItem(vanilla, i);
-        Component item;
-        if (cell && IsType(cell, "ls.VMInventorySlot"))
-            ReadComponent(cell, "Object", item);
-        std::string uuid = item.ptr && IsType(item.ptr, "ls.VMItem") ? Uuid(item.ptr) : std::string();
-        uint64_t handle = 0;
-        if (!uuid.empty())
-        {
-            handle = ItemHandle(item.ptr);
-            session.handles[uuid] = handle;
-        }
-        if (!uuid.empty() && cb.allowed && cb.allowed(session.chr, session.slot, handle, uuid.c_str()))
-            ok = ListAdd(list, cell) >= 0;
-        Release(cell);
-    }
-    for (void* slot : extra)
+    for (void* slot : slots)
     {
         if (ok)
             ok = ListAdd(list, slot) >= 0;
@@ -541,13 +537,13 @@ void AddCampChests(Panel& p)
     }
     if (!ok)
     {
-        log("picker: can't add to the list, no camp chest");
+        log("picker: couldn't add to our list, using the game's");
         Release(list);
         return;
     }
     SetAnimated(session.list, ItemsSourceDP, &list); // passed by address of the pointer
     session.itemsSource = list;
-    log("picker: %zu camp chest items added to %d", extra.size(), count);
+    log("picker: %zu looks (%zu carried, %zu in camp chests)", slots.size(), carried, slots.size() - carried);
 }
 
 void* CommandInterface(void* dc, const char* name)
@@ -772,8 +768,8 @@ void Tick(uint8_t* manager)
         SetAnimated(session.header, Id::NoesisTextBlockTextDP, &text);
         session.headerSet = true;
     }
-    if (!session.chestsTried)
-        AddCampChests(p);
+    if (!session.sourceBuilt)
+        BuildSourceList(p);
 
     std::vector<void*> cells;
     FindTyped(session.list, "ListBoxItem", cells);
