@@ -857,7 +857,7 @@ void* FindResource(const char* key)
 }
 
 // reusing the status marker, needs resizing
-constexpr float kBadgeSize = 30.0f;             // slots are 88
+constexpr float kBadgeSize = 24.0f;             // slots are 88
 constexpr float kBadgeMargin[4] = {0, 5, 5, 0}; // l t r b
 constexpr int Stretch_Uniform = 2;              // None 0, Fill 1, Uniform 2
 
