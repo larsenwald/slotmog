@@ -7,6 +7,10 @@
 // UseGameObject (clicking a cell) picks the look instead of equipping. Drag, right click and tooltips are off
 // while it's open. Everything gets put back when it closes or moves to another slot/character.
 // Don't hold on to Noesis pointers between updates unless they're retained in Session!!
+//
+// Controller (CharacterPanel_c) is its own mess: list = EquipmentSelectionView, needs the hidden toggle as well as
+// the command (SetSelectorToggle), and there's no hover so we preview the focused cell. We track focus through
+// ClearItemNewFlag because it runs with the cell's item whenever focus moves. A applies, B backs out.
 #include "picker.h"
 
 #include "game_addresses.h"
@@ -340,7 +344,10 @@ struct Session
     void* dragCommand = nullptr;
     void* menuCommand = nullptr;
     bool sourceBuilt = false;
-    void* itemsSource = nullptr; // retained, our own list
+    void* itemsSource = nullptr;  // retained, our own list
+    bool controller = false;      // CharacterPanel_c
+    void* focusCommand = nullptr; // controller: ClearItemNewFlag
+    std::string focused;          // controller: uuid of the focused item
 };
 Session session;
 
@@ -398,11 +405,30 @@ void* ContentRoot(uint8_t* manager)
     return windows ? Read<void*>(windows, 0x2e8) : nullptr;
 }
 
+// "CharacterPanel" or "CharacterPanel_c", plus its DataContext type
+bool SheetWidget(void* w, bool* controller = nullptr)
+{
+    const char* name = w && IsType(w, "ls.UIWidget") ? ElementName(w) : nullptr;
+    if (!name)
+        return false;
+    const bool c = std::strcmp(name, "CharacterPanel_c") == 0;
+    if (!c && std::strcmp(name, "CharacterPanel") != 0)
+        return false;
+    if (controller)
+        *controller = c;
+    return true;
+}
+bool SheetDataContext(void* dc, bool controller)
+{
+    return IsType(dc, controller ? "gui::DCCharacterPanels" : "gui::DCAlchemy");
+}
+
 // sheet widget showing this character
 struct Panel
 {
     void* widget = nullptr;
     void* dc = nullptr;
+    bool controller = false;
     Component player, character, equipment;
 };
 bool FindPanel(uint8_t* manager, const std::string& uuid, Panel& out)
@@ -414,13 +440,11 @@ bool FindPanel(uint8_t* manager, const std::string& uuid, Panel& out)
     for (uint32_t i = 0; i < count && i < 256; ++i)
     {
         void* w = Child(root, i);
-        if (!w || !IsType(w, "ls.UIWidget"))
-            continue;
-        const char* name = ElementName(w);
-        if (!name || std::strcmp(name, "CharacterPanel") != 0)
+        bool controller = false;
+        if (!SheetWidget(w, &controller))
             continue;
         void* dc = At<Getter>(Id::GetDataContext)(w);
-        if (!IsType(dc, "gui::DCAlchemy"))
+        if (!SheetDataContext(dc, controller))
             continue;
         ReadComponent(dc, "CurrentPlayer", out.player);
         ReadComponent(out.player.ptr, "SelectedCharacter", out.character);
@@ -431,6 +455,7 @@ bool FindPanel(uint8_t* manager, const std::string& uuid, Panel& out)
             return false;
         out.widget = w;
         out.dc = dc;
+        out.controller = controller;
         return true;
     }
     return false;
@@ -560,10 +585,25 @@ struct ExecHook
 };
 ExecHook execHooks[4];
 
+#ifndef SLOTMOG_RELEASE
+bool devCmdLog = false;
+#endif
 // true: swallowed; caller holds mx
 bool HandleExecute(void* self, void* param)
 {
-    if (!session.active || !session.shown)
+#ifndef SLOTMOG_RELEASE
+    if (devCmdLog)
+        log("picker: cmd %p param %s", self, param ? TypeName(param) : "null");
+#endif
+    if (!session.active)
+        return false;
+    if (session.controller && self == session.focusCommand)
+    { // don't swallow this one
+        if (param && IsType(param, "ls.VMItem"))
+            session.focused = Uuid(param);
+        return false;
+    }
+    if (!session.shown)
         return false;
     if (self == session.dragCommand || self == session.menuCommand)
     {
@@ -667,6 +707,30 @@ void OnOpenToolTip(void* controller)
     openToolTipOriginal(controller);
 }
 
+// "EquipmentSelector" StackPanel animates to Visible/Collapsed with Equipment.ShowAvailableEquipment
+bool SelectorShown(void* widget)
+{
+    void* selector = FindNamed(widget, "EquipmentSelector");
+    auto v = selector ? static_cast<const int*>(ValuePtr(selector, Id::NoesisVisibilityDP, 4)) : nullptr;
+    return v && *v == Visibility_Visible;
+}
+// controller list opens with a hidden toggle (ToggleEquipmentSelectorButton), False = open. base value so B still works
+bool SetSelectorToggle(void* widget, bool open)
+{
+    void* button = FindNamed(widget, "ToggleEquipmentSelectorButton");
+    void* dp = button && game_addresses::Address(Id::NoesisToggleIsCheckedDP) ? DP(Id::NoesisToggleIsCheckedDP) : nullptr;
+    void* manager = dp ? Read<void*>(dp, 0x18) : nullptr;
+    if (!manager)
+    {
+        log("picker: no selector toggle");
+        return false;
+    }
+    const uint8_t value[2] = {1, static_cast<uint8_t>(open ? 0 : 1)};
+    Virtual<void (*)(void*, void*, void*, const void*, uint8_t, void*, void*, int)>(manager, 17)(
+        manager, button, dp, value, 0, nullptr, nullptr, 0);
+    return true;
+}
+
 void StartRequested(uint8_t* manager, const Request& r)
 {
     Panel p;
@@ -684,12 +748,18 @@ void StartRequested(uint8_t* manager, const Request& r)
         log("picker: slot %d has no pop-out", r.slot);
         return;
     }
-    // already open on this slot, running it again would close it
+    // Already open on this slot, running the command again would close it. On controller the active slot follows focus
+    // even when the list is shut so check ShowAvailableEquipment.
     Component active, props;
     ReadComponent(p.character.ptr, "PlayerCharacterProperties", props);
     ReadComponent(props.ptr, "ActiveEquipmentSlot", active);
-    if (active.ptr != slotVm.ptr)
+    const bool showing = active.ptr == slotVm.ptr && (!p.controller || SelectorShown(p.widget));
+    if (!showing)
+    {
         ExecuteCommand(p.dc, "ShowAvailableEquipmentCommand", slotVm.ptr);
+        if (p.controller)
+            SetSelectorToggle(p.widget, true);
+    }
     session.active = true;
     session.chr = r.chr;
     session.slot = r.slot;
@@ -699,10 +769,15 @@ void StartRequested(uint8_t* manager, const Request& r)
     session.useCommand = CommandInterface(p.dc, "UseGameObject");
     session.dragCommand = CommandInterface(p.dc, "DragInventoryCommand");
     session.menuCommand = CommandInterface(p.dc, "ContextActionMenuFill");
+    session.controller = p.controller;
+    if (p.controller)
+        session.focusCommand = CommandInterface(p.dc, "ClearItemNewFlag");
     HookExecute(session.useCommand);
     HookExecute(session.dragCommand);
     HookExecute(session.menuCommand);
-    log("picker: session for slot %d of %016llx (use %p drag %p menu %p)", r.slot, r.chr, session.useCommand, session.dragCommand, session.menuCommand);
+    HookExecute(session.focusCommand);
+    log("picker: session for slot %d of %016llx (%s; use %p drag %p menu %p)", r.slot, r.chr,
+        p.controller ? "controller" : "mouse", session.useCommand, session.dragCommand, session.menuCommand);
 }
 
 bool Attached(void* element, void* widget)
@@ -713,9 +788,24 @@ bool Attached(void* element, void* widget)
 void FindElements(void* widget)
 {
     ReleaseElements();
-    session.header = FindNamed(widget, "EquipmentFilterHeader");
+    if (session.controller)
+    {
+        // title = first TextBlock (no name), cells = the ItemsControl
+        if (void* selector = FindNamed(widget, "EquipmentSelector"))
+        {
+            const uint32_t count = ChildCount(selector);
+            for (uint32_t i = 0; i < count && i < 64 && !session.header; ++i)
+                if (void* c = Child(selector, i); c && IsType(c, "TextBlock"))
+                    session.header = c;
+        }
+        session.list = FindNamed(widget, "EquipmentSelectionView");
+    }
+    else
+    {
+        session.header = FindNamed(widget, "EquipmentFilterHeader");
+        session.list = FindNamed(widget, "PopOutInventoryHolder");
+    }
     AddRef(session.header);
-    session.list = FindNamed(widget, "PopOutInventoryHolder");
     AddRef(session.list);
 }
 
@@ -730,30 +820,33 @@ void Tick(uint8_t* manager)
     }
     if (session.closeRequested)
     {
-        ExecuteCommand(p.dc, "HideAvailableEquipmentCommand", p.equipment.ptr);
+        if (!session.controller || !SetSelectorToggle(p.widget, false)) // storyboard runs the command for us
+            ExecuteCommand(p.dc, "HideAvailableEquipmentCommand", p.equipment.ptr);
         End("look chosen");
         return;
     }
-    if (!Attached(session.list, p.widget) || !Attached(session.header, p.widget))
+    const bool listOk = Attached(session.list, p.widget), headerOk = Attached(session.header, p.widget);
+    if (!listOk || !headerOk)
     {
-        if (session.header || session.list)
+        // pop-out got rebuilt and took our values with it, look again
+        if ((session.list && !listOk) || (session.header && !headerOk))
         {
             End("pop-out rebuilt");
             return;
-        } // ours are gone with it
+        }
         FindElements(p.widget);
     }
     if (!session.list || !session.header)
     {
         if (session.frames > 60)
-            End("pop-out not found");
+            End(session.list ? "pop-out header not found" : "pop-out list not found");
         return;
     }
     Component props, active;
     ReadComponent(p.character.ptr, "PlayerCharacterProperties", props);
     ReadComponent(props.ptr, "ActiveEquipmentSlot", active);
     // only our slot's VM while it's showing it, null when closed
-    const bool showing = active.ptr == session.slotVm;
+    const bool showing = active.ptr == session.slotVm && (!session.controller || SelectorShown(p.widget));
     if (!showing)
     {
         if (session.shown || session.frames > 60)
@@ -772,7 +865,7 @@ void Tick(uint8_t* manager)
         BuildSourceList(p);
 
     std::vector<void*> cells;
-    FindTyped(session.list, "ListBoxItem", cells);
+    FindTyped(session.list, session.controller ? "ContentPresenter" : "ListBoxItem", cells);
     session.cellUuids.clear();
     std::string hovered;
     for (void* cell : cells)
@@ -811,6 +904,12 @@ void Tick(uint8_t* manager)
             session.collapsed.erase(hiddenAt);
         }
         session.cellUuids.push_back(uuid);
+        if (session.controller)
+        {
+            if (uuid == session.focused)
+                hovered = uuid;
+            continue;
+        }
         auto over = static_cast<bool*>(ValuePtr(cell, Id::NoesisIsMouseOverDP, 1));
         if (over && *over)
             hovered = uuid;
@@ -1114,6 +1213,35 @@ void UpdateBadges(uint8_t* manager)
 }
 
 #ifndef SLOTMOG_RELEASE
+bool devCmdLogRequest = false;
+void DevCmdLogNow(uint8_t* manager)
+{
+    devCmdLogRequest = false;
+    void* root = ContentRoot(manager);
+    const uint32_t count = root ? ChildCount(root) : 0;
+    for (uint32_t i = 0; i < count && i < 256; ++i)
+    {
+        void* w = Child(root, i);
+        const char* name = w && IsType(w, "ls.UIWidget") ? ElementName(w) : nullptr;
+        if (!name || std::strncmp(name, "CharacterPanel", 14) != 0)
+            continue;
+        void* dc = At<Getter>(Id::GetDataContext)(w);
+        log("picker: cmdlog widget %s dc %s", name, dc ? TypeName(dc) : "null");
+        if (!dc)
+            continue;
+        for (const char* n : {"UseGameObject", "EquipItemCommand", "UnequipItemCommand", "ShowAvailableEquipmentCommand",
+                              "ShowAvailableEquipmentDelayedCommand", "HideAvailableEquipmentCommand", "ContextActionMenuFill",
+                              "ContextActionPressed", "DragInventoryCommand", "LaunchDefaultActionCommand", "ClearItemNewFlag",
+                              "UpdateEquipmentSlotNewFlagCommand", "ExamineCommand", "DropEquipmentSlotCommand"})
+        {
+            void* c = CommandInterface(dc, n);
+            log("picker: cmdlog   %s = %p", n, c);
+            if (c)
+                HookExecute(c);
+        }
+    }
+    devCmdLog = true;
+}
 struct DevVis
 {
     bool pending = false;
@@ -1121,7 +1249,6 @@ struct DevVis
     int value = 0;
     uintptr_t dpStatic = 0;
 } devVis;
-void* CharacterPanelWidget(uint8_t* manager);
 
 void DevVisibilityNow(uint8_t* manager)
 {
@@ -1168,6 +1295,8 @@ void UpdateInner(uint8_t* manager)
 #ifndef SLOTMOG_RELEASE
     if (devVis.pending)
         DevVisibilityNow(manager);
+    if (devCmdLogRequest)
+        DevCmdLogNow(manager);
 #endif
     if (request.pending)
     {
@@ -1322,6 +1451,7 @@ bool Active()
     std::lock_guard<std::recursive_mutex> lk(mx);
     return session.active;
 }
+
 bool Usable()
 {
     return installed && verified >= 0;
@@ -1341,6 +1471,11 @@ void DevVisibility(const char* name, int value)
     devVis.name = name;
     devVis.value = value;
     devVis.dpStatic = 0;
+}
+void DevCmdLog()
+{
+    std::lock_guard<std::recursive_mutex> lk(mx);
+    devCmdLogRequest = true;
 }
 void DevReadProperty(uintptr_t dpStatic, const char* name, int size)
 {

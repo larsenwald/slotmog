@@ -125,3 +125,8 @@ SIG(NoesisControlTemplateDP, Rip, 37, 0x05f7a590, 0, "41 B9 01 00 00 00 4C 8D 45
 SIG(NoesisCollectionCtor, Direct, 0, 0x04605550, 0, "40 53 B8 20 00 00 00 E8 ?? ?? ?? ?? 48 2B E0 48 8B D9 E8 ?? ?? ?? ?? 48 8D 05 ?? ?? ?? ?? 48 89 03 48 8D 05 ?? ?? ?? ?? 48 89 43 10 48 8D 05 ?? ?? ?? ?? 48 89 43 28 48 8D 05 ?? ?? ?? ?? 48 89 43 30 48 8D 05 ?? ?? ?? ?? 48 89 43 38 48 8D 05 ?? ?? ?? ?? 48 89 43 58")
 SIG(NoesisAppResources, Direct, 0, 0x04709100, 0, "B8 28 00 00 00 E8 ?? ?? ?? ?? 48 2B E0 48 8B 05 ?? ?? ?? ?? 48 85 C0 75 24")
 SIG(NoesisThemeResources, Direct, 0, 0x04708660, 0, "40 55 53 56 57 41 56 48 8D 6C 24 C9 B8 B0 00 00 00 E8 ?? ?? ?? ?? 48 2B E0 33 DB")
+SIG(WidgetContextMenuOpening, Direct, 0, 0x0210f840, 0, "48 89 5C 24 10 55 56 57 41 54 41 55 41 56 41 57 48 8B EC 48 83 EC 60 4C 8B E2")
+SIG(NoesisObjectAlloc, Rip, 6, 0x045a7660, 0, "B9 00 03 00 00 E8 ?? ?? ?? ?? 48 89 45 40 48 85 C0")
+SIG(LSContextMenuCtor, Rip, 4, 0x02109800, 0, "48 8B C8 E8 ?? ?? ?? ?? 48 8B F0 EB 03 49 8B F5 48 89 75 40")
+SIG(SetContextMenu, Rip, 11, 0x045aa440, 0, "48 8B 97 40 03 00 00 48 8B CB E8 ?? ?? ?? ?? 48 8B 8F 40 03 00 00")
+SIG(NoesisToggleIsCheckedDP, Rip, 14, 0x046853e5, 0, "4C 8B 4D E0 4C 8D 05 ?? ?? ?? ?? 48 8D 15 ?? ?? ?? ?? 48 8B CB E8 ?? ?? ?? ?? 90 48 8B 4D E0 48 85 C9 74 14 83 C8 FF F0 0F C1 41 08 83 F8 01 75 07 48 8B 01 FF 50 20 90 C6 45 28 00")

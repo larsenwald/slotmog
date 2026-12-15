@@ -32,6 +32,7 @@ bool Active();
 bool Usable();                                   // installed and the property check didn't fail
 void DevVisibility(const char* name, int value); // dev, -1 clears
 void DevReadProperty(uintptr_t dpStaticVa, const char* name, int size);
+void DevCmdLog();                    // dev, logs every command
 void Update(uint8_t* widgetManager); // probe build calls this too
 
 }
