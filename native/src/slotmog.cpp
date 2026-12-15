@@ -372,9 +372,9 @@ void PickerPreview(uint64_t chr, int slot, uint64_t item, const char* uuid);
 void PickerChoose(uint64_t chr, int slot, uint64_t item, const char* uuid);
 bool PickerAllowed(uint64_t chr, int slot, uint64_t item, const char* uuid);
 bool PickerHasLook(uint64_t chr, int slot);
-void PickerPreviewCb(uint64_t chr, int slot, const char* uuid) { PickerPreview(chr, slot, 0, uuid); }
-void PickerChooseCb(uint64_t chr, int slot, const char* uuid) { PickerChoose(chr, slot, 0, uuid); }
-bool PickerAllowedCb(uint64_t chr, int slot, const char* uuid) { return PickerAllowed(chr, slot, 0, uuid); }
+void PickerPreviewCb(uint64_t chr, int slot, uint64_t item, const char* uuid) { PickerPreview(chr, slot, item, uuid); }
+void PickerChooseCb(uint64_t chr, int slot, uint64_t item, const char* uuid) { PickerChoose(chr, slot, item, uuid); }
+bool PickerAllowedCb(uint64_t chr, int slot, uint64_t item, const char* uuid) { return PickerAllowed(chr, slot, item, uuid); }
 
 bool ResolveLookSEH(Look& l);
 

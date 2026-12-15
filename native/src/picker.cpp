@@ -15,6 +15,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <map>
 #include <vector>
 #include <windows.h>
 
@@ -140,8 +141,13 @@ void FindTyped(void* v, const char* type, std::vector<void*>& out, int depth = 0
 
 // Dependency properties. Set through the value manager (dp+0x18, vtable 17:
 // SetValue(manager, object, dp, value*, priority, expression, metadata, destination)).
+// Couldn't get a unique pattern for ItemsSource so we read it out of GetItemsSource (mov rdx, [rip+static] at +13)
+void** itemsSourceStatic = nullptr;
+constexpr Id ItemsSourceDP = Id::GetItemsSource;
 void* DP(Id staticId)
 {
+    if (staticId == ItemsSourceDP)
+        return itemsSourceStatic ? *itemsSourceStatic : nullptr;
     auto p = At<void**>(staticId);
     return p ? *p : nullptr;
 }
@@ -246,6 +252,16 @@ std::string Uuid(void* entityVm)
     std::string u = ReadString(s);
     return u.size() == 36 ? u : std::string();
 }
+// EntityHandle is an ls.EntityRef and its Str is the handle in decimal. yes really
+uint64_t ItemHandle(void* vmItem)
+{
+    Component ref;
+    ReadComponent(vmItem, "EntityHandle", ref);
+    void* prop = ref.ptr ? Property(ref.ptr, "Str") : nullptr;
+    auto s = prop ? Virtual<void* (*)(void*, void*)>(prop, 1)(prop, ref.ptr) : nullptr;
+    std::string v = ReadString(s);
+    return v.empty() ? 0 : std::strtoull(v.c_str(), nullptr, 10);
+}
 void* ICommand(void* command)
 {
     auto type = *At<void**>(Id::NoesisICommandType);
@@ -318,11 +334,20 @@ struct Session
     std::vector<void*> collapsed;       // retained, the ones we collapsed
     std::vector<std::string> cellUuids; // cells from this update
     std::string hovered;
-    void* useCommand = nullptr; // not retained, just for comparing
+    std::map<std::string, uint64_t> handles; // uuid -> handle
+    void* useCommand = nullptr;              // not retained, just for comparing
     void* dragCommand = nullptr;
     void* menuCommand = nullptr;
+    bool chestsTried = false;
+    void* itemsSource = nullptr; // retained, our own list
 };
 Session session;
+
+uint64_t HandleOf(const std::string& uuid)
+{
+    auto it = session.handles.find(uuid);
+    return it == session.handles.end() ? 0 : it->second;
+}
 
 void ReleaseElements()
 {
@@ -338,6 +363,8 @@ void RestoreSEH(void* const* cells, size_t count, void* header)
 {
     __try
     {
+        if (session.itemsSource && session.list)
+            ClearAnimated(session.list, ItemsSourceDP);
         for (size_t i = 0; i < count; ++i)
             ClearAnimated(cells[i], Id::NoesisVisibilityDP);
         if (header)
@@ -354,9 +381,10 @@ void End(const char* why)
     if (!session.active)
         return;
     if (!session.hovered.empty() && cb.preview)
-        cb.preview(session.chr, session.slot, nullptr);
+        cb.preview(session.chr, session.slot, 0, nullptr);
     RestoreSEH(session.collapsed.data(), session.collapsed.size(), session.headerSet ? session.header : nullptr);
     ReleaseElements();
+    Release(session.itemsSource);
     Release(session.slotVm);
     log("picker: session ended (%s)", why);
     session = {};
@@ -407,6 +435,109 @@ bool FindPanel(uint8_t* manager, const std::string& uuid, Panel& out)
     return false;
 }
 
+// Camp chests.
+// Collections: interface at +0x10 has Get (retained out), Add (vtable 8) and Count
+void* ListItem(void* list, int i)
+{
+    void* out = nullptr;
+    At<void** (*)(void*, void**, int)>(Id::CollectionGet)(static_cast<uint8_t*>(list) + 0x10, &out, i);
+    return out;
+}
+int ListSize(void* list)
+{
+    return list ? At<int (*)(void*)>(Id::CollectionCount)(static_cast<uint8_t*>(list) + 0x10) : 0;
+}
+int ListAdd(void* list, void* item)
+{
+    void* iface = static_cast<uint8_t*>(list) + 0x10;
+    return Virtual<int (*)(void*, void*)>(iface, 8)(iface, item);
+}
+// Make an empty list of the same class. Copied from how the game does it.
+void* NewListLike(void* model)
+{
+    auto p = At<uint8_t* (*)(size_t)>(Id::NoesisAlloc)(0x78);
+    if (!p)
+        return nullptr;
+    std::memset(p, 0, 0x78);
+    At<void (*)(void*)>(Id::NoesisCollectionCtor)(p); // refcount 1, ours
+    for (unsigned offset : {0x0u, 0x10u, 0x28u, 0x30u})
+        std::memcpy(p + offset, static_cast<uint8_t*>(model) + offset, 8);
+    return p;
+}
+
+// Chest items that fit, added after the normal cells in our own list. Can't add them to the game's list, it filters them out
+void AddCampChests(Panel& p)
+{
+    auto source = static_cast<void**>(ValuePtr(session.list, ItemsSourceDP, 8));
+    void* vanilla = source ? *source : nullptr;
+    if (!vanilla)
+        return;
+    const int count = ListSize(vanilla);
+    if (count == 0 && session.frames < 30)
+        return; // let the pop-out fill first (an empty list is fine later)
+    session.chestsTried = true;
+    Component uiData, chests;
+    ReadComponent(p.player.ptr, "UIData", uiData);
+    ReadComponent(uiData.ptr, "CampChests", chests);
+    std::vector<void*> extra; // retained chest slots
+    for (int i = 0, n = ListSize(chests.ptr); i < n; ++i)
+    {
+        void* chest = ListItem(chests.ptr, i);
+        Component inventories;
+        ReadComponent(chest, "Inventories", inventories);
+        for (int j = 0, m = ListSize(inventories.ptr); j < m; ++j)
+        {
+            void* inv = ListItem(inventories.ptr, j);
+            Component slots;
+            if (inv && IsType(inv, "ls.VMInventory"))
+                ReadComponent(inv, "Slots", slots);
+            for (int k = 0, o = ListSize(slots.ptr); k < o; ++k)
+            {
+                void* slot = ListItem(slots.ptr, k);
+                Component item;
+                if (slot && IsType(slot, "ls.VMInventorySlot"))
+                    ReadComponent(slot, "Object", item);
+                std::string uuid = item.ptr && IsType(item.ptr, "ls.VMItem") ? Uuid(item.ptr) : std::string();
+                const uint64_t handle = uuid.empty() ? 0 : ItemHandle(item.ptr);
+                if (!uuid.empty() && handle && cb.allowed && cb.allowed(session.chr, session.slot, handle, uuid.c_str()))
+                {
+                    session.handles[uuid] = handle;
+                    extra.push_back(slot);
+                }
+                else
+                    Release(slot);
+            }
+            Release(inv);
+        }
+        Release(chest);
+    }
+    if (extra.empty())
+        return;
+    void* list = NewListLike(vanilla);
+    bool ok = list != nullptr;
+    for (int i = 0; ok && i < count; ++i)
+    {
+        void* cell = ListItem(vanilla, i);
+        ok = ListAdd(list, cell) >= 0;
+        Release(cell);
+    }
+    for (void* slot : extra)
+    {
+        if (ok)
+            ok = ListAdd(list, slot) >= 0;
+        Release(slot);
+    }
+    if (!ok)
+    {
+        log("picker: can't add to the list, no camp chest");
+        Release(list);
+        return;
+    }
+    SetAnimated(session.list, ItemsSourceDP, &list); // passed by address of the pointer
+    session.itemsSource = list;
+    log("picker: %zu camp chest items added to %d", extra.size(), count);
+}
+
 void* CommandInterface(void* dc, const char* name)
 {
     Component command;
@@ -448,12 +579,12 @@ bool HandleExecute(void* self, void* param)
         return false; // normal inventory, not ours
     if (!session.hovered.empty() && cb.preview)
     {
-        cb.preview(session.chr, session.slot, nullptr);
+        cb.preview(session.chr, session.slot, 0, nullptr);
         session.hovered.clear();
     }
     log("picker: choose %s for slot %d of %016llx", uuid.c_str(), session.slot, session.chr);
     if (cb.choose)
-        cb.choose(session.chr, session.slot, uuid.c_str());
+        cb.choose(session.chr, session.slot, HandleOf(uuid), uuid.c_str());
     session.closeRequested = true;
     return true;
 }
@@ -629,6 +760,8 @@ void Tick(uint8_t* manager)
         SetAnimated(session.header, Id::NoesisTextBlockTextDP, &text);
         session.headerSet = true;
     }
+    if (!session.chestsTried)
+        AddCampChests(p);
 
     std::vector<void*> cells;
     FindTyped(session.list, "ListBoxItem", cells);
@@ -649,7 +782,10 @@ void Tick(uint8_t* manager)
         // cells get recycled, always check the current item
         auto hiddenAt = std::find(session.collapsed.begin(), session.collapsed.end(), cell);
         const bool hidden = hiddenAt != session.collapsed.end();
-        const bool allowed = !cb.allowed || cb.allowed(session.chr, session.slot, uuid.c_str());
+        uint64_t& handle = session.handles[uuid];
+        if (!handle)
+            handle = ItemHandle(item.ptr);
+        const bool allowed = !cb.allowed || cb.allowed(session.chr, session.slot, handle, uuid.c_str());
         if (!allowed)
         {
             if (!hidden)
@@ -676,7 +812,7 @@ void Tick(uint8_t* manager)
         log("picker: hover %s (%zu cells, %zu hidden)", hovered.empty() ? "(none)" : hovered.c_str(), session.cellUuids.size(), session.collapsed.size());
         session.hovered = hovered;
         if (cb.preview)
-            cb.preview(session.chr, session.slot, hovered.empty() ? nullptr : hovered.c_str());
+            cb.preview(session.chr, session.slot, hovered.empty() ? 0 : HandleOf(hovered), hovered.empty() ? nullptr : hovered.c_str());
     }
 }
 
@@ -974,7 +1110,7 @@ bool VerifyProperties()
         Id id;
         const char* name;
     } dps[] = {
-        {Id::NoesisIsMouseOverDP, "IsMouseOver"}, {Id::NoesisTextBlockTextDP, "Text"}, {Id::NoesisVisibilityDP, "Visibility"}, {Id::NoesisImageSourceDP, "Source"}, {Id::NoesisWidthDP, "Width"}, {Id::NoesisHeightDP, "Height"}, {Id::NoesisMarginDP, "Margin"}, {Id::NoesisImageStretchDP, "Stretch"}};
+        {Id::NoesisIsMouseOverDP, "IsMouseOver"}, {Id::NoesisTextBlockTextDP, "Text"}, {Id::NoesisVisibilityDP, "Visibility"}, {Id::NoesisImageSourceDP, "Source"}, {Id::NoesisWidthDP, "Width"}, {Id::NoesisHeightDP, "Height"}, {Id::NoesisMarginDP, "Margin"}, {Id::NoesisImageStretchDP, "Stretch"}, {ItemsSourceDP, "ItemsSource"}};
     for (auto& d : dps)
     {
         void* dp = DP(d.id);
@@ -1043,7 +1179,7 @@ bool Install(const Callbacks& callbacks, Logger logger)
         Id::NoesisElementName, Id::NoesisSymbol, Id::NoesisFindDeclaredProperty, Id::NoesisICommandType, Id::NoesisCast,
         Id::NoesisIsMouseOverDP, Id::NoesisTextBlockTextDP, Id::NoesisVisibilityDP, Id::NoesisOpenToolTip,
         Id::NoesisImageSourceDP, Id::NoesisAppResources, Id::NoesisThemeResources, Id::NoesisWidthDP, Id::NoesisHeightDP,
-        Id::NoesisMarginDP, Id::NoesisImageStretchDP};
+        Id::NoesisMarginDP, Id::NoesisImageStretchDP, Id::NoesisAlloc, Id::NoesisCollectionCtor, ItemsSourceDP};
     for (Id id : required)
         if (!game_addresses::Address(id))
         {
@@ -1060,6 +1196,14 @@ bool Install(const Callbacks& callbacks, Logger logger)
     int32_t rel;
     std::memcpy(&rel, dcGetter + 0x19, sizeof rel);
     getValueRaw = reinterpret_cast<GetValueRaw_t>(dcGetter + 0x1d + rel);
+    auto isGetter = At<uint8_t*>(Id::GetItemsSource);
+    if (isGetter[13] != 0x48 || isGetter[14] != 0x8B || isGetter[15] != 0x15)
+    {
+        log("picker: unexpected GetItemsSource body");
+        return false;
+    }
+    std::memcpy(&rel, isGetter + 16, sizeof rel);
+    itemsSourceStatic = reinterpret_cast<void**>(isGetter + 20 + rel);
     if (MH_CreateHook(At<void*>(Id::NoesisOpenToolTip), reinterpret_cast<void*>(&OnOpenToolTip),
                       reinterpret_cast<void**>(&openToolTipOriginal)) != MH_OK)
     {

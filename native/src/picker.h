@@ -9,10 +9,11 @@ namespace picker
 
 struct Callbacks
 {
-    // UI thread. nullptr preview = clear
-    void (*preview)(uint64_t characterHandle, int slot, const char* itemUuid);
-    void (*choose)(uint64_t characterHandle, int slot, const char* itemUuid);
-    bool (*allowed)(uint64_t characterHandle, int slot, const char* itemUuid);
+    // Called from the UI thread with handle (0 if unknown) and uuid. nullptr preview = clear.
+    // Prefer the handle, camp chest items aren't in the party.
+    void (*preview)(uint64_t characterHandle, int slot, uint64_t itemHandle, const char* itemUuid);
+    void (*choose)(uint64_t characterHandle, int slot, uint64_t itemHandle, const char* itemUuid);
+    bool (*allowed)(uint64_t characterHandle, int slot, uint64_t itemHandle, const char* itemUuid);
     bool (*hasLook)(uint64_t characterHandle, int slot);
 };
 
