@@ -835,7 +835,7 @@ struct Badge
 };
 std::vector<Badge> badges;   // retained
 void* mirrorImage = nullptr; // retained, "MarkerSpecialItemMagicMirror"
-void* hiddenImage = nullptr; // crossed out eye from the helmet toggle, retained; (void*)1 when not found
+void* hiddenImage = nullptr; // crossed out eye from the helmet toggle, retained
 int badgeFrame = 0;
 int badgeStage = 0; // for the fault log
 
@@ -1003,16 +1003,17 @@ void UpdateBadges(uint8_t* manager)
     if (mirrorImage == reinterpret_cast<void*>(1))
         return;
     if (!hiddenImage)
-    {
+    { // keep looking, the toggle isn't always built yet
+        static bool missLogged = false;
         badgeStage = 6;
         hiddenImage = FindHiddenEye(widget);
-        if (!hiddenImage)
-        {
-            log("picker: no hidden eye");
-            hiddenImage = reinterpret_cast<void*>(1);
-        }
-        else
+        if (hiddenImage)
             log("picker: hidden eye %p", hiddenImage);
+        else if (!missLogged)
+        {
+            missLogged = true;
+            log("picker: no hidden eye yet");
+        }
     }
     // slot VMs (VMEquipment.Helmet etc)
     void* dc = At<Getter>(Id::GetDataContext)(widget);
@@ -1062,7 +1063,7 @@ void UpdateBadges(uint8_t* manager)
             continue; // rings, amulet, instrument etc
         const uint64_t chr = Read<uint64_t>(vm, 0x120);
         int state = cb.slotState ? cb.slotState(chr, slot) : SlotNormal;
-        if (state == SlotHidden && hiddenImage == reinterpret_cast<void*>(1))
+        if (state == SlotHidden && !hiddenImage)
             state = SlotNormal;
         if (state != SlotNormal)
             want.push_back({icon, slot, chr, state});
