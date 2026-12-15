@@ -802,6 +802,7 @@ void Tick(uint8_t* manager)
             Release(cell);
             session.collapsed.erase(hiddenAt);
         }
+        log("cell %p %s", cell, uuid.c_str());
         session.cellUuids.push_back(uuid);
         auto over = static_cast<bool*>(ValuePtr(cell, Id::NoesisIsMouseOverDP, 1));
         if (over && *over)
