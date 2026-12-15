@@ -1363,7 +1363,8 @@ bool OpenEmptySlotMenuImpl(uint8_t* behavior, void* sender, uint8_t* args) {
     memcpy(src, emptyTranslation, 8);
     memcpy(src + 8, emptyTranslation, 8);
     *reinterpret_cast<uint64_t*>(src + 0x18) = NullHandle;
-    src[0x7a] = 1;
+    src[0x7a] = 1;   // enabled
+    src[0x7b] = 1;   // 0 = red like stealing
     At<void (*)(void*)>(AddressId::ClearTargetActions)(collection);
     if (CanChangeAppearance() && !AddRowSEH(collection, src, MA_EmptyChange, "Change Appearance")) EMPTY_FAIL(10);
     if (hasLook) AddRowSEH(collection, src, MA_EmptyRemove, "Remove Appearance");
