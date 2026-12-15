@@ -30,6 +30,11 @@ inline Hands Decide(Type const* main, Type const* off, bool drawn) {
     if (off) h.off = SelectBone(*off, drawn, main != nullptr, false);
     if (off && off->shield && !drawn) h.off = off->offStowed;
     if (main && off && main->twoHanded && drawn) h.off = off->offStowed;   // no room
+    if (main && h.main == NoString) h.main = SelectBone(*main, drawn, false, false);   // not versatile
+    if (off && h.off == NoString) h.off = drawn ? off->mainStowed : off->oneStowed;
+    if (off && h.off == NoString) h.off = off->mainStowed;
+    if (off && h.main == h.off && !drawn) h.off = off->oneStowed != h.main ? off->oneStowed : off->mainStowed;
+    // TODO bows
     return h;
 }
 
