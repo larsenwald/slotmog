@@ -7,6 +7,13 @@
 namespace picker
 {
 
+enum SlotState
+{
+    SlotNormal = 0,
+    SlotLook = 1,
+    SlotHidden = 2
+};
+
 struct Callbacks
 {
     // Called from the UI thread with handle (0 if unknown) and uuid. nullptr preview = clear.
@@ -14,7 +21,8 @@ struct Callbacks
     void (*preview)(uint64_t characterHandle, int slot, uint64_t itemHandle, const char* itemUuid);
     void (*choose)(uint64_t characterHandle, int slot, uint64_t itemHandle, const char* itemUuid);
     bool (*allowed)(uint64_t characterHandle, int slot, uint64_t itemHandle, const char* itemUuid);
-    bool (*hasLook)(uint64_t characterHandle, int slot);
+    // SlotNormal = none, SlotLook = mirror, SlotHidden = closed eye
+    int (*slotState)(uint64_t characterHandle, int slot);
 };
 
 using Logger = void (*)(const char*, ...);

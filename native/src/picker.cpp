@@ -515,10 +515,22 @@ void AddCampChests(Panel& p)
         return;
     void* list = NewListLike(vanilla);
     bool ok = list != nullptr;
+    // right after opening the list can be the whole inventory incl. empty slots, those showed up as blank cells
     for (int i = 0; ok && i < count; ++i)
     {
         void* cell = ListItem(vanilla, i);
-        ok = ListAdd(list, cell) >= 0;
+        Component item;
+        if (cell && IsType(cell, "ls.VMInventorySlot"))
+            ReadComponent(cell, "Object", item);
+        std::string uuid = item.ptr && IsType(item.ptr, "ls.VMItem") ? Uuid(item.ptr) : std::string();
+        uint64_t handle = 0;
+        if (!uuid.empty())
+        {
+            handle = ItemHandle(item.ptr);
+            session.handles[uuid] = handle;
+        }
+        if (!uuid.empty() && cb.allowed && cb.allowed(session.chr, session.slot, handle, uuid.c_str()))
+            ok = ListAdd(list, cell) >= 0;
         Release(cell);
     }
     for (void* slot : extra)
@@ -802,7 +814,6 @@ void Tick(uint8_t* manager)
             Release(cell);
             session.collapsed.erase(hiddenAt);
         }
-        log("cell %p %s", cell, uuid.c_str());
         session.cellUuids.push_back(uuid);
         auto over = static_cast<bool*>(ValuePtr(cell, Id::NoesisIsMouseOverDP, 1));
         if (over && *over)
@@ -824,9 +835,11 @@ struct Badge
     void* icon = nullptr;
     int slot = -1;
     uint64_t chr = 0;
+    int state = SlotNormal;
 };
-std::vector<Badge> badges;   // icons showing the mirror (retained)
+std::vector<Badge> badges;   // retained
 void* mirrorImage = nullptr; // retained, "MarkerSpecialItemMagicMirror"
+void* hiddenImage = nullptr; // crossed out eye from the helmet toggle, retained; (void*)1 when not found
 int badgeFrame = 0;
 int badgeStage = 0; // for the fault log
 
@@ -897,6 +910,59 @@ void FindAllNamed(void* v, const char* name, std::vector<void*>& out, int depth 
 
 constexpr bool kBadges = true;
 
+// Boxed<String>: BaseComponent (vtable, refcount) then the String
+std::string BoxedString(void* boxed)
+{
+    const char* type = boxed ? TypeName(boxed) : nullptr;
+    return type && std::strstr(type, "String") ? ReadString(static_cast<uint8_t*>(boxed) + 0x10) : std::string();
+}
+
+// No global resource for the crossed out eye. It's set by a DataTrigger in the helmet's VisibilityButton template, in the
+// Setter's Style as Resources["IconNormal"].
+void* FindHiddenEye(void* widget)
+{
+    std::vector<void*> buttons;
+    FindAllNamed(widget, "VisibilityButton", buttons);
+    for (void* button : buttons)
+    {
+        auto tp = static_cast<void**>(ValuePtr(button, Id::NoesisControlTemplateDP, 8));
+        Component triggers;
+        if (tp && *tp)
+            ReadComponent(*tp, "Triggers", triggers);
+        for (int i = 0, n = ListSize(triggers.ptr); i < n; ++i)
+        {
+            void* trigger = ListItem(triggers.ptr, i);
+            Component value, setters, setter, style, resources;
+            if (trigger)
+                ReadComponent(trigger, "Value", value);
+            if (BoxedString(value.ptr) == "Hidden")
+            {
+                ReadComponent(trigger, "Setters", setters);
+                void* first = ListSize(setters.ptr) > 0 ? ListItem(setters.ptr, 0) : nullptr;
+                if (first)
+                    ReadComponent(first, "Value", style);
+                if (style.ptr && IsType(style.ptr, "Style"))
+                    ReadComponent(style.ptr, "Resources", resources);
+                void* out = nullptr;
+                if (resources.ptr)
+                {
+                    void* iface = static_cast<uint8_t*>(resources.ptr) + 0x10;
+                    if (!Virtual<bool (*)(void*, const char*, void**)>(iface, 6)(iface, "IconNormal", &out))
+                        out = nullptr;
+                }
+                Release(first);
+                Release(trigger);
+                if (out && IsType(out, "BitmapImage"))
+                    return out; // retained
+                Release(out);
+                continue;
+            }
+            Release(trigger);
+        }
+    }
+    return nullptr;
+}
+
 void* CharacterPanelWidget(uint8_t* manager)
 {
     void* widget = nullptr;
@@ -940,6 +1006,18 @@ void UpdateBadges(uint8_t* manager)
     }
     if (mirrorImage == reinterpret_cast<void*>(1))
         return;
+    if (!hiddenImage)
+    {
+        badgeStage = 6;
+        hiddenImage = FindHiddenEye(widget);
+        if (!hiddenImage)
+        {
+            log("picker: no hidden eye");
+            hiddenImage = reinterpret_cast<void*>(1);
+        }
+        else
+            log("picker: hidden eye %p", hiddenImage);
+    }
     // slot VMs (VMEquipment.Helmet etc)
     void* dc = At<Getter>(Id::GetDataContext)(widget);
     Component player, character, equipment;
@@ -987,9 +1065,11 @@ void UpdateBadges(uint8_t* manager)
         if (slot < 0)
             continue; // rings, amulet, instrument etc
         const uint64_t chr = Read<uint64_t>(vm, 0x120);
-        const bool look = cb.hasLook && cb.hasLook(chr, slot);
-        if (look)
-            want.push_back({icon, slot, chr});
+        int state = cb.slotState ? cb.slotState(chr, slot) : SlotNormal;
+        if (state == SlotHidden && hiddenImage == reinterpret_cast<void*>(1))
+            state = SlotNormal;
+        if (state != SlotNormal)
+            want.push_back({icon, slot, chr, state});
     }
 
     badgeStage = 3;
@@ -998,7 +1078,7 @@ void UpdateBadges(uint8_t* manager)
     {
         bool keep = false;
         for (auto& w : want)
-            if (w.icon == badges[i].icon && w.slot == badges[i].slot && w.chr == badges[i].chr)
+            if (w.icon == badges[i].icon && w.slot == badges[i].slot && w.chr == badges[i].chr && w.state == badges[i].state)
             {
                 keep = true;
                 break;
@@ -1023,7 +1103,8 @@ void UpdateBadges(uint8_t* manager)
         if (have)
             continue;
         badgeStage = 4;
-        SetAnimated(w.icon, Id::NoesisImageSourceDP, &mirrorImage); // address of the pointer again
+        void* image = w.state == SlotHidden ? hiddenImage : mirrorImage;
+        SetAnimated(w.icon, Id::NoesisImageSourceDP, &image); // address of the pointer again
         badgeStage = 5;
         SetAnimated(w.icon, Id::NoesisWidthDP, &kBadgeSize);
         SetAnimated(w.icon, Id::NoesisHeightDP, &kBadgeSize);
@@ -1111,7 +1192,7 @@ bool VerifyProperties()
         Id id;
         const char* name;
     } dps[] = {
-        {Id::NoesisIsMouseOverDP, "IsMouseOver"}, {Id::NoesisTextBlockTextDP, "Text"}, {Id::NoesisVisibilityDP, "Visibility"}, {Id::NoesisImageSourceDP, "Source"}, {Id::NoesisWidthDP, "Width"}, {Id::NoesisHeightDP, "Height"}, {Id::NoesisMarginDP, "Margin"}, {Id::NoesisImageStretchDP, "Stretch"}, {ItemsSourceDP, "ItemsSource"}};
+        {Id::NoesisIsMouseOverDP, "IsMouseOver"}, {Id::NoesisTextBlockTextDP, "Text"}, {Id::NoesisVisibilityDP, "Visibility"}, {Id::NoesisImageSourceDP, "Source"}, {Id::NoesisWidthDP, "Width"}, {Id::NoesisHeightDP, "Height"}, {Id::NoesisMarginDP, "Margin"}, {Id::NoesisImageStretchDP, "Stretch"}, {ItemsSourceDP, "ItemsSource"}, {Id::NoesisControlTemplateDP, "Template"}};
     for (auto& d : dps)
     {
         void* dp = DP(d.id);
@@ -1180,7 +1261,8 @@ bool Install(const Callbacks& callbacks, Logger logger)
         Id::NoesisElementName, Id::NoesisSymbol, Id::NoesisFindDeclaredProperty, Id::NoesisICommandType, Id::NoesisCast,
         Id::NoesisIsMouseOverDP, Id::NoesisTextBlockTextDP, Id::NoesisVisibilityDP, Id::NoesisOpenToolTip,
         Id::NoesisImageSourceDP, Id::NoesisAppResources, Id::NoesisThemeResources, Id::NoesisWidthDP, Id::NoesisHeightDP,
-        Id::NoesisMarginDP, Id::NoesisImageStretchDP, Id::NoesisAlloc, Id::NoesisCollectionCtor, ItemsSourceDP};
+        Id::NoesisMarginDP, Id::NoesisImageStretchDP, Id::NoesisAlloc, Id::NoesisCollectionCtor, ItemsSourceDP,
+        Id::NoesisControlTemplateDP};
     for (Id id : required)
         if (!game_addresses::Address(id))
         {

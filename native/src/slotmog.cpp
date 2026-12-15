@@ -371,7 +371,7 @@ bool PickerCharacterUuid(uint64_t chr, char (&text)[37]) {
 void PickerPreview(uint64_t chr, int slot, uint64_t item, const char* uuid);
 void PickerChoose(uint64_t chr, int slot, uint64_t item, const char* uuid);
 bool PickerAllowed(uint64_t chr, int slot, uint64_t item, const char* uuid);
-bool PickerHasLook(uint64_t chr, int slot);
+int PickerSlotState(uint64_t chr, int slot);
 void PickerPreviewCb(uint64_t chr, int slot, uint64_t item, const char* uuid) { PickerPreview(chr, slot, item, uuid); }
 void PickerChooseCb(uint64_t chr, int slot, uint64_t item, const char* uuid) { PickerChoose(chr, slot, item, uuid); }
 bool PickerAllowedCb(uint64_t chr, int slot, uint64_t item, const char* uuid) { return PickerAllowed(chr, slot, item, uuid); }
@@ -940,10 +940,12 @@ void PickerChoose(uint64_t chr, int slot, uint64_t item, const char* uuid) {
     ui::actions.push_back(std::move(a));
 }
 
-bool PickerHasLook(uint64_t chr, int slot) {
+int PickerSlotState(uint64_t chr, int slot) {
     std::lock_guard<std::recursive_mutex> lk(g_mx);
     Guid g;
-    return UuidOf(chr, g) && g_slots.count({ g, slot }) > 0;
+    if (!UuidOf(chr, g)) return picker::SlotNormal;
+    if (g_hidden.count({ g, slot })) return picker::SlotHidden;   // hidden wins
+    return g_slots.count({ g, slot }) ? picker::SlotLook : picker::SlotNormal;
 }
 
 bool PickerAllowed(uint64_t chr, int slot, uint64_t item, const char* uuid) {
@@ -1716,7 +1718,7 @@ DWORD WINAPI Init(LPVOID) {
     }
     if (!net_sync::Install({ &CaptureLooks, &ApplyHostList, &ApplyPeerOp, &EditableBy, &ApplyEditable, &Log }, g_dir))
         Log("net: co-op sync unavailable");
-    g_pickerInstalled = picker::Install({ &PickerPreviewCb, &PickerChooseCb, &PickerAllowedCb, &PickerHasLook }, &Log);
+    g_pickerInstalled = picker::Install({ &PickerPreviewCb, &PickerChooseCb, &PickerAllowedCb, &PickerSlotState }, &Log);
 #ifndef SLOTMOG_RELEASE
     ui::Install(&Log, g_dir);
 #endif
