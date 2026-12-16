@@ -1319,6 +1319,7 @@ void* BehaviorProperty(void* behavior, AddressId property) {
 #else
 #define EMPTY_FAIL(n) return false
 #endif
+bool FillEmptySlotMenu(int slot, uint64_t character, uint8_t* player, void* popup);
 bool OpenEmptySlotMenuImpl(uint8_t* behavior, void* sender, uint8_t* args) {
     if (!g_world || !sender || !args || args[0x10]) EMPTY_FAIL(1);
     auto grid = *reinterpret_cast<void**>(behavior + 0xe0);
@@ -1336,6 +1337,16 @@ bool OpenEmptySlotMenuImpl(uint8_t* behavior, void* sender, uint8_t* args) {
     const bool twoHandedPlaceholder = equippedType == 2 && (slot == 4 || slot == 6);
     if (!empty && !twoHandedPlaceholder) EMPTY_FAIL(5);
 
+    auto player = static_cast<uint8_t**>(BehaviorProperty(behavior, AddressId::ContextMenuPlayerProperty)); // Player
+    void* popupType = *At<void**>(AddressId::ContextMenuType);                                   // ls.ContextMenu
+    if (!player || !*player || !popupType) EMPTY_FAIL(7);
+    void* popup = At<void* (*)(void*, void*)>(AddressId::NoesisCast)(popupType, sender);
+    if (!popup) EMPTY_FAIL(8);
+    return FillEmptySlotMenu(slot, character, *player, popup);
+}
+
+// rows for an empty slot, player VM +0x310
+bool FillEmptySlotMenu(int slot, uint64_t character, uint8_t* player, void* popup) {
     bool hasLook, hidden;
     {
         std::lock_guard<std::recursive_mutex> lk(g_mx);
@@ -1348,13 +1359,8 @@ bool OpenEmptySlotMenuImpl(uint8_t* behavior, void* sender, uint8_t* args) {
     const bool canToggle = (hasLook || hidden) && slot != 0 && slot != 16;
     if (!CanChangeAppearance() && !hasLook && !canToggle) return false;
 
-    auto player = static_cast<uint8_t**>(BehaviorProperty(behavior, AddressId::ContextMenuPlayerProperty)); // Player
-    void* popupType = *At<void**>(AddressId::ContextMenuType);                                   // ls.ContextMenu
-    if (!player || !*player || !popupType) EMPTY_FAIL(7);
-    void* popup = At<void* (*)(void*, void*)>(AddressId::NoesisCast)(popupType, sender);
-    if (!popup) EMPTY_FAIL(8);
-    void* collection = *player + 0x310;
-    void* items = At<Getter>(AddressId::GetTargetActions)(collection);
+    void* collection = player + 0x310;
+    void* items = At<void* (*)(void*)>(AddressId::GetTargetActions)(collection);
     auto emptyTranslation = *At<const uint8_t**>(AddressId::EmptyTranslationHandle);
     if (!items || !emptyTranslation) EMPTY_FAIL(9);
 
@@ -1388,6 +1394,46 @@ bool OpenEmptySlotMenu(uint8_t* behavior, void* sender, uint8_t* args) {
 
 void hk_ContextMenuOpening(uint8_t* behavior, void* sender, uint8_t* args) {
     if (!OpenEmptySlotMenu(behavior, sender, args)) o_ContextMenuOpening(behavior, sender, args);
+}
+
+// controller menu. X -> ShowContextMenu -> ContextMenuOpening on the slot's LSEntityObject. widget's handler attaches
+// its shared menu (+0x340, created on first use) and fills it, but only if there's an item. so do that for empty
+// slots ourselves. command reads args +0x18
+using WidgetMenuOpening_t = void (*)(uint8_t* widget, uint8_t* args);
+WidgetMenuOpening_t o_WidgetMenuOpening = nullptr;
+
+bool ControllerEmptySlotMenuImpl(uint8_t* widget, uint8_t* args) {
+    if (!g_world || !widget || !args || (widget[0x392] & 2)) return false;
+    void* source = *reinterpret_cast<void**>(args);
+    void* slotVmPtr = nullptr; void* playerPtr = nullptr;
+    if (!picker::ControllerEmptySlot(widget, source, &slotVmPtr, &playerPtr)) return false;
+    auto slotVm = static_cast<uint8_t*>(slotVmPtr);
+    const int slot = slotVm[0x48];
+    const uint64_t character = *reinterpret_cast<uint64_t*>(slotVm + 0x120);
+    if (!IsPanelSlot(slot) || *reinterpret_cast<int*>(slotVm + 0x90) != 0) EMPTY_FAIL(20);
+    auto& menu = *reinterpret_cast<void**>(widget + 0x340);
+    if (!menu) {   // 0x300 byte ls.ContextMenu, same as the widget makes
+        void* memory = At<void* (*)(size_t)>(AddressId::NoesisObjectAlloc)(0x300);
+        if (!memory) EMPTY_FAIL(21);
+        menu = At<void* (*)(void*)>(AddressId::LSContextMenuCtor)(memory);
+        if (!menu) EMPTY_FAIL(22);
+    }
+    if (!FillEmptySlotMenu(slot, character, static_cast<uint8_t*>(playerPtr), menu)) EMPTY_FAIL(23);
+    // let the widget's handler open it, it opens anything that has items. when we opened it ourselves it never closed again
+    At<void (*)(void*, void*)>(AddressId::SetContextMenu)(source, menu);
+    Log("menu: controller empty slot %d of %016llx", slot, character);
+    return true;
+}
+
+bool ControllerEmptySlotMenu(uint8_t* widget, uint8_t* args) {
+    __try { return ControllerEmptySlotMenuImpl(widget, args); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { Log("controller empty slot menu: exception"); return false; }
+}
+
+void hk_WidgetMenuOpening(uint8_t* widget, uint8_t* args) {
+    const bool ours = ControllerEmptySlotMenu(widget, args);   // empty slot first
+    o_WidgetMenuOpening(widget, args);
+    if (ours && args && !*reinterpret_cast<void**>(args + 0x18)) Log("menu: controller menu didn't open");
 }
 
 void OnMenuAction(int id);
@@ -1629,6 +1675,7 @@ void __fastcall hk_ReloadProc(uint8_t* system, void** worldRef) {
 #endif
             else if (c.op == "vis" && guid[0]) picker::DevVisibility(guid, slot);
             else if (c.op == "dp" && guid[0]) picker::DevReadProperty((uintptr_t)c.h, guid, slot);
+            else if (c.op == "cmdlog") picker::DevCmdLog();
             else if (c.op == "mem") { Log("mem %016llx (base %p):", c.h, (void*)g_base); MemSEH(c.h, slot > 0 ? slot : 0x24); }
             else if (c.op == "preview" && slot >= 0) SetPreview(c.h, slot, 0, guid[0] == '-' ? std::string() : std::string(guid));
             else if (c.op == "choose" && slot >= 0 && guid[0]) ChooseItem(c.h, slot, 0, guid);
@@ -1694,6 +1741,7 @@ DWORD WINAPI Init(LPVOID) {
         { RVA_MenuRowAdd, (void*)&hk_RowAdd, (void**)&o_RowAdd, "menu row add" },
         { RVA_MenuPopulate, (void*)&hk_MenuPopulate, (void**)&o_MenuPopulate, "menu populate" },
         { RVA_ContextMenuOpening, (void*)&hk_ContextMenuOpening, (void**)&o_ContextMenuOpening, "empty slot menu opening" },
+        { AddressId::WidgetContextMenuOpening, (void*)&hk_WidgetMenuOpening, (void**)&o_WidgetMenuOpening, "controller slot menu opening" },
         { RVA_ActionSelected, (void*)&hk_ActionSelected, (void**)&o_ActionSelected, "menu action selected" },
         { RVA_ItemVisualKind, (void*)&hk_ItemVisualKind, (void**)&o_ItemVisualKind, "item visual kind" },
         { RVA_PaperdollSlotUpdate, (void*)&hk_PaperdollSlotUpdate, (void**)&o_PaperdollSlotUpdate, "paperdoll slot update" },

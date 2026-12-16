@@ -924,7 +924,9 @@ void Tick(uint8_t* manager)
 }
 
 // Mirror badges.
-// Uses the magic mirror marker in the "StatusIcon" Image every slot template already has. Animation layer so it cleans up.
+// Uses the magic mirror marker in the "StatusIcon" Image every slot template already has. Animation layer so it cleans
+// up. Controller has no StatusIcon but every slot has an unused "InstrumentVisibility" image, so we steal that one and
+// move it to the top right.
 struct Badge
 {
     void* icon = nullptr;
@@ -932,9 +934,10 @@ struct Badge
     uint64_t chr = 0;
     int state = SlotNormal;
 };
-std::vector<Badge> badges;   // retained
-void* mirrorImage = nullptr; // retained, "MarkerSpecialItemMagicMirror"
-void* hiddenImage = nullptr; // crossed out eye from the helmet toggle, retained
+std::vector<Badge> badges;    // retained
+void* mirrorImage = nullptr;  // retained, "MarkerSpecialItemMagicMirror"
+void* hiddenImage = nullptr;  // crossed out eye from the helmet toggle, retained
+void* hiddenImageC = nullptr; // retained: the controller sheet's crossed-out eye (c_ico_visibility_None)
 int badgeFrame = 0;
 int badgeStage = 0; // for the fault log
 
@@ -958,7 +961,10 @@ void* FindResource(const char* key)
 // reusing the status marker, needs resizing
 constexpr float kBadgeSize = 30.0f;             // slots are 88
 constexpr float kBadgeMargin[4] = {0, 5, 5, 0}; // l t r b
-constexpr int Stretch_Uniform = 2;              // None 0, Fill 1, Uniform 2
+// controller: it's bottom left of a 110 frame, margin pushes it top right
+constexpr float kBadgeSizeC = 36.0f;
+constexpr float kBadgeMarginC[4] = {110 - 36 - 6, 0, 0, 110 - 36 - 6};
+constexpr int Stretch_Uniform = 2; // None 0, Fill 1, Uniform 2
 
 void ClearBadge(Badge& b)
 {
@@ -1058,21 +1064,47 @@ void* FindHiddenEye(void* widget)
     return nullptr;
 }
 
-void* CharacterPanelWidget(uint8_t* manager)
+void* CharacterPanelWidget(uint8_t* manager, bool* controller = nullptr)
 {
     void* widget = nullptr;
     if (void* root = ContentRoot(manager); root && IsType(root, "Grid"))
     {
         const uint32_t count = ChildCount(root);
         for (uint32_t i = 0; i < count && i < 256 && !widget; ++i)
-        {
-            void* w = Child(root, i);
-            const char* name = w && IsType(w, "ls.UIWidget") ? ElementName(w) : nullptr;
-            if (name && std::strcmp(name, "CharacterPanel") == 0)
+            if (void* w = Child(root, i); SheetWidget(w, controller))
                 widget = w;
-        }
     }
     return widget;
+}
+
+// Controller has no resource for it either. "VanityVisibility" shows it while the normal outfit is on, and an untouched
+// "InstrumentVisibility" has the plain eye. So if they differ that's our icon.
+void* FindHiddenMarkC(void* widget)
+{
+    std::vector<void*> vanity, instrument;
+    FindAllNamed(widget, "VanityVisibility", vanity);
+    FindAllNamed(widget, "InstrumentVisibility", instrument);
+    void* eye = nullptr;
+    for (void* image : instrument)
+    {
+        bool badged = false;
+        for (auto& b : badges)
+            if (b.icon == image)
+                badged = true;
+        auto source = badged ? nullptr : static_cast<void**>(ValuePtr(image, Id::NoesisImageSourceDP, 8));
+        if (source && *source)
+        {
+            eye = *source;
+            break;
+        }
+    }
+    if (!eye || vanity.empty())
+        return nullptr;
+    auto source = static_cast<void**>(ValuePtr(vanity[0], Id::NoesisImageSourceDP, 8));
+    if (!source || !*source || *source == eye || !IsType(*source, "BitmapImage"))
+        return nullptr;
+    AddRef(*source);
+    return *source;
 }
 
 void UpdateBadges(uint8_t* manager)
@@ -1081,7 +1113,8 @@ void UpdateBadges(uint8_t* manager)
         return;
     if (++badgeFrame % 20)
         return; // few times a second is enough
-    void* widget = CharacterPanelWidget(manager);
+    bool controller = false;
+    void* widget = CharacterPanelWidget(manager, &controller);
     if (!widget)
     {
         ClearBadges();
@@ -1101,23 +1134,24 @@ void UpdateBadges(uint8_t* manager)
     }
     if (mirrorImage == reinterpret_cast<void*>(1))
         return;
-    if (!hiddenImage)
+    void*& hidden = controller ? hiddenImageC : hiddenImage;
+    if (!hidden)
     { // keep looking, the toggle isn't always built yet
-        static bool missLogged = false;
+        static bool missLogged[2] = {};
         badgeStage = 6;
-        hiddenImage = FindHiddenEye(widget);
-        if (hiddenImage)
-            log("picker: hidden eye %p", hiddenImage);
-        else if (!missLogged)
+        hidden = controller ? FindHiddenMarkC(widget) : FindHiddenEye(widget);
+        if (hidden)
+            log("picker: hidden eye %p (%s)", hidden, controller ? "controller" : "mouse");
+        else if (!missLogged[controller])
         {
-            missLogged = true;
-            log("picker: no hidden eye yet");
+            missLogged[controller] = true;
+            log("picker: no hidden eye on %s yet", controller ? "controller" : "mouse");
         }
     }
     // slot VMs (VMEquipment.Helmet etc)
     void* dc = At<Getter>(Id::GetDataContext)(widget);
     Component player, character, equipment;
-    if (dc && IsType(dc, "gui::DCAlchemy"))
+    if (dc && SheetDataContext(dc, controller))
         ReadComponent(dc, "CurrentPlayer", player);
     if (player.ptr)
         ReadComponent(player.ptr, "SelectedCharacter", character);
@@ -1146,7 +1180,7 @@ void UpdateBadges(uint8_t* manager)
     }
     badgeStage = 1;
     std::vector<void*> icons;
-    FindAllNamed(widget, "StatusIcon", icons);
+    FindAllNamed(widget, controller ? "InstrumentVisibility" : "StatusIcon", icons);
     badgeStage = 2;
     std::vector<Badge> want;
     for (void* icon : icons)
@@ -1162,7 +1196,7 @@ void UpdateBadges(uint8_t* manager)
             continue; // rings, amulet, instrument etc
         const uint64_t chr = Read<uint64_t>(vm, 0x120);
         int state = cb.slotState ? cb.slotState(chr, slot) : SlotNormal;
-        if (state == SlotHidden && !hiddenImage)
+        if (state == SlotHidden && !hidden)
             state = SlotNormal;
         if (state != SlotNormal)
             want.push_back({icon, slot, chr, state});
@@ -1199,12 +1233,13 @@ void UpdateBadges(uint8_t* manager)
         if (have)
             continue;
         badgeStage = 4;
-        void* image = w.state == SlotHidden ? hiddenImage : mirrorImage;
+        void* image = w.state == SlotHidden ? hidden : mirrorImage;
         SetAnimated(w.icon, Id::NoesisImageSourceDP, &image); // address of the pointer again
         badgeStage = 5;
-        SetAnimated(w.icon, Id::NoesisWidthDP, &kBadgeSize);
-        SetAnimated(w.icon, Id::NoesisHeightDP, &kBadgeSize);
-        SetAnimated(w.icon, Id::NoesisMarginDP, kBadgeMargin);
+        const float* size = controller ? &kBadgeSizeC : &kBadgeSize;
+        SetAnimated(w.icon, Id::NoesisWidthDP, size);
+        SetAnimated(w.icon, Id::NoesisHeightDP, size);
+        SetAnimated(w.icon, Id::NoesisMarginDP, controller ? kBadgeMarginC : kBadgeMargin);
         SetAnimated(w.icon, Id::NoesisImageStretchDP, &Stretch_Uniform);
         SetAnimatedVisibility(w.icon, Visibility_Visible);
         AddRef(w.icon);
@@ -1452,6 +1487,53 @@ bool Active()
     return session.active;
 }
 
+namespace
+{
+bool ControllerEmptySlotSEH(void* widget, void* source, void** slotVm, void** player)
+{
+    __try
+    {
+        bool controller = false;
+        if (!SheetWidget(widget, &controller) || !controller)
+            return false;
+        // LSEntityObject, no DataContext if the slot is empty
+        if (!source || !IsType(source, "ls.LSEntityObject") || At<Getter>(Id::GetDataContext)(source))
+            return false;
+        void* vm = nullptr;
+        void* v = Parent(source);
+        for (int depth = 0; v && depth < 4 && !vm; ++depth, v = Parent(v))
+        {
+            void* dc = At<Getter>(Id::GetDataContext)(v);
+            if (dc && IsType(dc, "ls.VMEquipmentSlot"))
+                vm = dc;
+        }
+        void* dc = At<Getter>(Id::GetDataContext)(widget);
+        if (!vm || !SheetDataContext(dc, true))
+            return false;
+        void* current = nullptr; // DC keeps it alive
+        if (void* prop = Property(dc, "CurrentPlayer"))
+            Virtual<void** (*)(void*, void**, void*)>(prop, 3)(prop, &current, dc);
+        if (!current)
+            return false;
+        Release(current);
+        *slotVm = vm;
+        *player = current;
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
+}
+}
+
+bool ControllerEmptySlot(void* widget, void* source, void** slotVm, void** player)
+{
+    if (!installed || verified < 0)
+        return false;
+    std::lock_guard<std::recursive_mutex> lk(mx);
+    return ControllerEmptySlotSEH(widget, source, slotVm, player);
+}
 bool Usable()
 {
     return installed && verified >= 0;
