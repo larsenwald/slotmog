@@ -1423,6 +1423,113 @@ bool ToScreen(void* visual, NsPoint local, NsPoint& screen)
     return true;
 }
 
+// controller: badge on the focused slot
+const Badge* FocusedBadge(void* widget)
+{
+    for (auto& b : badges)
+    {
+        void* vm = SlotVmAbove(b.icon);
+        bool focused = false;
+        bool inSlot = false; // start above the icon's parent
+        for (void* v = Parent(b.icon); v && v != widget && !focused; v = Parent(v))
+        {
+            const bool slotElement = At<Getter>(Id::GetDataContext)(v) == vm;
+            if (!slotElement)
+            {
+                if (inSlot)
+                    break;
+                continue;
+            }
+            inSlot = true;
+            auto within = static_cast<const bool*>(ValuePtr(v, Id::NoesisKeyboardFocusWithinDP, 1));
+            focused = within && *within;
+        }
+        if (focused && ShownOnScreen(b.icon, widget))
+            return &b;
+    }
+    return nullptr;
+}
+
+void UpdateHover(uint8_t* manager)
+{
+    bool controller = false;
+    void* widget = CharacterPanelWidget(manager, &controller);
+    if (widget != hover.widget)
+    {
+        DropHover();
+        hover.widget = widget;
+    }
+    if (!widget)
+        return;
+    // tree takes a few frames to build, keep trying
+    if (!hover.canvas && (++hover.tries % 10 != 1 || !BuildHover(widget)))
+        return;
+
+    // mouse: badge under the cursor. controller: focused slot
+    const Badge* over = nullptr;
+    NsPoint anchor{};
+    if (controller)
+    {
+        over = FocusedBadge(widget);
+        const float size = kBadgeSizeC;
+        if (over && !ToScreen(over->icon, {size / 2, 0}, anchor))
+            over = nullptr;
+    }
+    else
+    {
+        POINT cursor;
+        HWND hwnd = GameWindow();
+        if (hwnd && GetCursorPos(&cursor) && WindowFromPoint(cursor) == hwnd && ScreenToClient(hwnd, &cursor))
+        {
+            anchor = {static_cast<float>(cursor.x), static_cast<float>(cursor.y)};
+            for (auto& b : badges)
+            {
+                NsPoint local;
+                if (FromScreen(b.icon, anchor, local) && local.x >= 0 && local.y >= 0 && local.x < kBadgeSize && local.y < kBadgeSize &&
+                    ShownOnScreen(b.icon, widget))
+                {
+                    over = &b;
+                    break;
+                }
+            }
+        }
+    }
+    if (!over)
+    {
+        HideHover();
+        return;
+    }
+    const ULONGLONG now = GetTickCount64();
+    if (over->icon != hover.icon || over->state != hover.state)
+    {
+        HideHover();
+        hover.icon = over->icon;
+        hover.state = over->state;
+        hover.since = now;
+    }
+    if (now - hover.since < kHoverDwellMs)
+        return;
+
+    if (!hover.shown)
+    {
+        char name[256] = {};
+        const bool hidden = over->state == SlotHidden;
+        if (!hidden && !(cb.lookName && cb.lookName(over->chr, over->slot, name, sizeof name)))
+            return;
+        std::string text = hidden ? std::string("Hidden") : std::string(name);
+        NsString s = StringOf(text);
+        SetAnimated(hover.name, Id::NoesisTextBlockTextDP, &s);
+        SetAnimatedVisibility(hover.prefix, hidden ? Visibility_Collapsed : Visibility_Visible);
+        SetAnimatedVisibility(hover.box, Visibility_Visible);
+        hover.shown = true;
+    }
+    NsPoint at;
+    if (!FromScreen(hover.canvas, anchor, at))
+        return;
+    const float margin[4] = {at.x - kHoverBoxW / 2, at.y - kHoverBoxH - kHoverGap, 0, 0};
+    SetAnimated(hover.box, Id::NoesisMarginDP, margin);
+}
+
 #ifndef SLOTMOG_RELEASE
 bool devCmdLogRequest = false;
 void DevCmdLogNow(uint8_t* manager)
@@ -1519,6 +1626,7 @@ void UpdateInner(uint8_t* manager)
     if (session.active)
         Tick(manager);
     UpdateBadges(manager);
+    UpdateHover(manager);
 }
 
 // check the property names before writing to them. has to wait for the first update, they're registered in static init
@@ -1529,7 +1637,7 @@ bool VerifyProperties()
         Id id;
         const char* name;
     } dps[] = {
-        {Id::NoesisIsMouseOverDP, "IsMouseOver"}, {Id::NoesisTextBlockTextDP, "Text"}, {Id::NoesisVisibilityDP, "Visibility"}, {Id::NoesisImageSourceDP, "Source"}, {Id::NoesisWidthDP, "Width"}, {Id::NoesisHeightDP, "Height"}, {Id::NoesisMarginDP, "Margin"}, {Id::NoesisImageStretchDP, "Stretch"}, {ItemsSourceDP, "ItemsSource"}, {Id::NoesisControlTemplateDP, "Template"}};
+        {Id::NoesisIsMouseOverDP, "IsMouseOver"}, {Id::NoesisTextBlockTextDP, "Text"}, {Id::NoesisVisibilityDP, "Visibility"}, {Id::NoesisImageSourceDP, "Source"}, {Id::NoesisWidthDP, "Width"}, {Id::NoesisHeightDP, "Height"}, {Id::NoesisMarginDP, "Margin"}, {Id::NoesisImageStretchDP, "Stretch"}, {ItemsSourceDP, "ItemsSource"}, {Id::NoesisControlTemplateDP, "Template"}, {Id::NoesisKeyboardFocusWithinDP, "IsKeyboardFocusWithin"}};
     for (auto& d : dps)
     {
         void* dp = DP(d.id);
@@ -1574,6 +1682,7 @@ void UpdateGuarded(uint8_t* manager)
             (void*)faultAddress, (unsigned long long)(faultAddress - (uintptr_t)GetModuleHandleW(nullptr)), (void*)faultTarget);
         session.active = false; // leak them, safer
         badges.clear();
+        hover = {};
     }
     mx.unlock();
 }
@@ -1599,7 +1708,7 @@ bool Install(const Callbacks& callbacks, Logger logger)
         Id::NoesisIsMouseOverDP, Id::NoesisTextBlockTextDP, Id::NoesisVisibilityDP, Id::NoesisOpenToolTip,
         Id::NoesisImageSourceDP, Id::NoesisAppResources, Id::NoesisThemeResources, Id::NoesisWidthDP, Id::NoesisHeightDP,
         Id::NoesisMarginDP, Id::NoesisImageStretchDP, Id::NoesisAlloc, Id::NoesisCollectionCtor, ItemsSourceDP,
-        Id::NoesisControlTemplateDP};
+        Id::NoesisControlTemplateDP, Id::ParseXaml, Id::CollectionAdd, Id::FindName, Id::NoesisPointFromScreen, Id::NoesisKeyboardFocusWithinDP};
     for (Id id : required)
         if (!game_addresses::Address(id))
         {

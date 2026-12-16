@@ -23,6 +23,8 @@ struct Callbacks
     bool (*allowed)(uint64_t characterHandle, int slot, uint64_t itemHandle, const char* itemUuid);
     // SlotNormal = none, SlotLook = mirror, SlotHidden = closed eye
     int (*slotState)(uint64_t characterHandle, int slot);
+    // name for the badge label. false = no look
+    bool (*lookName)(uint64_t characterHandle, int slot, char* out, size_t size);
 };
 
 using Logger = void (*)(const char*, ...);
