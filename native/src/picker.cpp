@@ -939,7 +939,10 @@ void* mirrorImage = nullptr;  // retained, "MarkerSpecialItemMagicMirror"
 void* hiddenImage = nullptr;  // crossed out eye from the helmet toggle, retained
 void* hiddenImageC = nullptr; // retained: the controller sheet's crossed-out eye (c_ico_visibility_None)
 int badgeFrame = 0;
-int badgeStage = 0; // for the fault log
+int badgeFastFrames = 0;        // run every frame for a bit after opening
+void* badgeWidget = nullptr;    // only compared
+void* badgeCharacter = nullptr; // only compared
+int badgeStage = 0;             // for the fault log
 
 // StaticResource lookup: app dictionary, then theme (+0x10 is the dictionary, vtable 6 TryGetValue(key, Ptr* out))
 void* FindResource(const char* key)
@@ -1111,15 +1114,31 @@ void UpdateBadges(uint8_t* manager)
 {
     if (!kBadges)
         return;
-    if (++badgeFrame % 20)
-        return; // few times a second is enough
     bool controller = false;
     void* widget = CharacterPanelWidget(manager, &controller);
     if (!widget)
     {
+        badgeWidget = nullptr;
         ClearBadges();
         return;
     }
+    // Walks the whole sheet so only a few times a second, except right after opening. Otherwise the badges pop in late.
+    void* dc = At<Getter>(Id::GetDataContext)(widget);
+    Component player, character, equipment;
+    if (dc && SheetDataContext(dc, controller))
+        ReadComponent(dc, "CurrentPlayer", player);
+    if (player.ptr)
+        ReadComponent(player.ptr, "SelectedCharacter", character);
+    if (widget != badgeWidget || character.ptr != badgeCharacter)
+    {
+        badgeWidget = widget;
+        badgeCharacter = character.ptr;
+        badgeFastFrames = 90;
+    }
+    if (badgeFastFrames > 0)
+        --badgeFastFrames;
+    else if (++badgeFrame % 20)
+        return;
     if (!mirrorImage)
     {
         mirrorImage = FindResource("MarkerSpecialItemMagicMirror");
@@ -1149,12 +1168,6 @@ void UpdateBadges(uint8_t* manager)
         }
     }
     // slot VMs (VMEquipment.Helmet etc)
-    void* dc = At<Getter>(Id::GetDataContext)(widget);
-    Component player, character, equipment;
-    if (dc && SheetDataContext(dc, controller))
-        ReadComponent(dc, "CurrentPlayer", player);
-    if (player.ptr)
-        ReadComponent(player.ptr, "SelectedCharacter", character);
     if (character.ptr)
         ReadComponent(character.ptr, "Equipment", equipment);
     if (!equipment.ptr || !IsType(equipment.ptr, "ls.VMEquipment"))
