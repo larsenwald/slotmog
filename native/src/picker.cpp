@@ -16,6 +16,7 @@
 #include "game_addresses.h"
 #include "MinHook.h"
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -339,6 +340,7 @@ struct Session
     std::vector<void*> collapsed;       // retained, the ones we collapsed
     std::vector<std::string> cellUuids; // cells from this update
     std::string hovered;
+    void* hoveredCell = nullptr;             // hovered or focused cell. NOT retained, only good for this update
     std::map<std::string, uint64_t> handles; // uuid -> handle
     void* useCommand = nullptr;              // not retained, just for comparing
     void* dragCommand = nullptr;
@@ -868,6 +870,7 @@ void Tick(uint8_t* manager)
     FindTyped(session.list, session.controller ? "ContentPresenter" : "ListBoxItem", cells);
     session.cellUuids.clear();
     std::string hovered;
+    void* hoveredCell = nullptr;
     for (void* cell : cells)
     {
         void* slotDc = At<Getter>(Id::GetDataContext)(cell);
@@ -907,13 +910,20 @@ void Tick(uint8_t* manager)
         if (session.controller)
         {
             if (uuid == session.focused)
+            {
                 hovered = uuid;
+                hoveredCell = cell;
+            }
             continue;
         }
         auto over = static_cast<bool*>(ValuePtr(cell, Id::NoesisIsMouseOverDP, 1));
         if (over && *over)
+        {
             hovered = uuid;
+            hoveredCell = cell;
+        }
     }
+    session.hoveredCell = hoveredCell;
     if (hovered != session.hovered)
     {
         log("picker: hover %s (%zu cells, %zu hidden)", hovered.empty() ? "(none)" : hovered.c_str(), session.cellUuids.size(), session.collapsed.size());
@@ -1288,7 +1298,8 @@ struct Hover
     void* box = nullptr;    // canvas owns the rest
     void* prefix = nullptr;
     void* name = nullptr;
-    void* icon = nullptr; // the badge under the cursor (not retained), and since when
+    void* icon = nullptr; // what we're hovering and since when. not retained
+    std::string item;     // item uuid, cells get recycled
     ULONGLONG since = 0;
     int state = SlotNormal;
     bool shown = false;
@@ -1355,6 +1366,11 @@ bool ShownOnScreen(void* v, void* top)
     }
     return false;
 }
+
+void ForgetHover()
+{
+    hover = {};
+} // something crashed, don't touch the pointers
 
 void HideHover()
 {
@@ -1450,6 +1466,13 @@ const Badge* FocusedBadge(void* widget)
     return nullptr;
 }
 
+// cell width so we can center the label
+float CellWidth(void* cell)
+{
+    auto w = static_cast<const float*>(ValuePtr(cell, Id::NoesisWidthDP, 4));
+    return w && *w > 0 && *w < 1000 ? *w : 110.0f;
+}
+
 void UpdateHover(uint8_t* manager)
 {
     bool controller = false;
@@ -1465,46 +1488,78 @@ void UpdateHover(uint8_t* manager)
     if (!hover.canvas && (++hover.tries % 10 != 1 || !BuildHover(widget)))
         return;
 
-    // mouse: badge under the cursor. controller: focused slot
-    const Badge* over = nullptr;
+    // cell first, then badge. mouse label follows the cursor, controller one sits above
+    void* key = nullptr; // only compared
+    int state = SlotNormal;
+    const Badge* badge = nullptr;
+    std::string cellUuid;
     NsPoint anchor{};
-    if (controller)
+    NsPoint cursor{};
+    bool haveCursor = false;
+    if (!controller)
     {
-        over = FocusedBadge(widget);
-        const float size = kBadgeSizeC;
-        if (over && !ToScreen(over->icon, {size / 2, 0}, anchor))
-            over = nullptr;
-    }
-    else
-    {
-        POINT cursor;
+        POINT p;
         HWND hwnd = GameWindow();
-        if (hwnd && GetCursorPos(&cursor) && WindowFromPoint(cursor) == hwnd && ScreenToClient(hwnd, &cursor))
+        if (hwnd && GetCursorPos(&p) && WindowFromPoint(p) == hwnd && ScreenToClient(hwnd, &p))
         {
-            anchor = {static_cast<float>(cursor.x), static_cast<float>(cursor.y)};
-            for (auto& b : badges)
+            cursor = {static_cast<float>(p.x), static_cast<float>(p.y)};
+            haveCursor = true;
+        }
+    }
+    if (session.active && session.shown)
+    {
+        if (session.hoveredCell && !session.hovered.empty())
+        {
+            key = session.hoveredCell;
+            cellUuid = session.hovered;
+            if (controller)
             {
-                NsPoint local;
-                if (FromScreen(b.icon, anchor, local) && local.x >= 0 && local.y >= 0 && local.x < kBadgeSize && local.y < kBadgeSize &&
-                    ShownOnScreen(b.icon, widget))
-                {
-                    over = &b;
-                    break;
-                }
+                if (!ToScreen(key, {CellWidth(key) / 2, 0}, anchor))
+                    key = nullptr;
+            }
+            else if (haveCursor)
+                anchor = cursor;
+            else
+                key = nullptr;
+        }
+    }
+    else if (controller)
+    {
+        badge = FocusedBadge(widget);
+        if (badge && !ToScreen(badge->icon, {kBadgeSizeC / 2, 0}, anchor))
+            badge = nullptr;
+    }
+    else if (haveCursor)
+    {
+        anchor = cursor;
+        for (auto& b : badges)
+        {
+            NsPoint local;
+            if (FromScreen(b.icon, anchor, local) && local.x >= 0 && local.y >= 0 && local.x < kBadgeSize && local.y < kBadgeSize &&
+                ShownOnScreen(b.icon, widget))
+            {
+                badge = &b;
+                break;
             }
         }
     }
-    if (!over)
+    if (badge)
+    {
+        key = badge->icon;
+        state = badge->state;
+    }
+    if (!key)
     {
         HideHover();
         return;
     }
     const ULONGLONG now = GetTickCount64();
-    if (over->icon != hover.icon || over->state != hover.state)
+    if (key != hover.icon || state != hover.state || cellUuid != hover.item)
     {
         HideHover();
-        hover.icon = over->icon;
-        hover.state = over->state;
+        hover.icon = key;
+        hover.state = state;
+        hover.item = cellUuid;
         hover.since = now;
     }
     if (now - hover.since < kHoverDwellMs)
@@ -1513,13 +1568,21 @@ void UpdateHover(uint8_t* manager)
     if (!hover.shown)
     {
         char name[256] = {};
-        const bool hidden = over->state == SlotHidden;
-        if (!hidden && !(cb.lookName && cb.lookName(over->chr, over->slot, name, sizeof name)))
+        bool prefix = false;
+        if (badge && badge->state == SlotHidden)
+            std::snprintf(name, sizeof name, "Hidden");
+        else if (badge)
+        {
+            if (!(cb.lookName && cb.lookName(badge->chr, badge->slot, name, sizeof name)))
+                return;
+            prefix = true;
+        }
+        else if (!(cb.itemName && cb.itemName(HandleOf(cellUuid), cellUuid.c_str(), name, sizeof name)))
             return;
-        std::string text = hidden ? std::string("Hidden") : std::string(name);
+        const std::string text(name);
         NsString s = StringOf(text);
         SetAnimated(hover.name, Id::NoesisTextBlockTextDP, &s);
-        SetAnimatedVisibility(hover.prefix, hidden ? Visibility_Collapsed : Visibility_Visible);
+        SetAnimatedVisibility(hover.prefix, prefix ? Visibility_Visible : Visibility_Collapsed);
         SetAnimatedVisibility(hover.box, Visibility_Visible);
         hover.shown = true;
     }
@@ -1682,7 +1745,7 @@ void UpdateGuarded(uint8_t* manager)
             (void*)faultAddress, (unsigned long long)(faultAddress - (uintptr_t)GetModuleHandleW(nullptr)), (void*)faultTarget);
         session.active = false; // leak them, safer
         badges.clear();
-        hover = {};
+        ForgetHover();
     }
     mx.unlock();
 }
