@@ -25,6 +25,8 @@ struct Callbacks
     int (*slotState)(uint64_t characterHandle, int slot);
     // name for the badge label. false = no look
     bool (*lookName)(uint64_t characterHandle, int slot, char* out, size_t size);
+    // name for the cell label
+    bool (*itemName)(uint64_t itemHandle, const char* itemUuid, char* out, size_t size);
 };
 
 using Logger = void (*)(const char*, ...);
