@@ -1733,6 +1733,10 @@ void WaitForGameStartup() {
     Log("game started (%.1f s)", (GetTickCount64() - start) / 1000.0);
 }
 
+#ifndef SLOTMOG_RELEASE
+void LoadReloadState();
+#endif
+
 DWORD WINAPI Init(LPVOID) {
     wchar_t buf[MAX_PATH];
     GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
@@ -1801,10 +1805,45 @@ DWORD WINAPI Init(LPVOID) {
     }
     Log("hooks enabled");
 #ifndef SLOTMOG_RELEASE
+    LoadReloadState();
     g_cmdThread = CreateThread(nullptr, 0, CmdThread, nullptr, 0, nullptr);
 #endif
     return 0;
 }
+#ifndef SLOTMOG_RELEASE
+// dev hot reload: write the looks to a file for the next copy. uuid0 uuid1 slot hidden templateId|name
+std::wstring ReloadStatePath() { return g_dir + L"\\reload_state.txt"; }
+void SaveReloadState() {
+    FILE* f = _wfopen(ReloadStatePath().c_str(), L"w");
+    if (!f) return;
+    for (auto const& r : CaptureLooks())
+        fprintf(f, "%016llx %016llx %d %d %s|%s\n", (unsigned long long)r.uuid[0], (unsigned long long)r.uuid[1], r.slot, r.hidden ? 1 : 0,
+                r.templateId.c_str(), r.name.c_str());
+    fclose(f);
+}
+void LoadReloadState() {
+    FILE* f = _wfopen(ReloadStatePath().c_str(), L"r");
+    if (!f) return;
+    save_looks::Records records;
+    char line[1024];
+    while (fgets(line, sizeof line, f)) {
+        save_looks::Record r{};
+        unsigned long long a = 0, b = 0; int slot = 0, hidden = 0, used = 0;
+        if (sscanf(line, "%llx %llx %d %d %n", &a, &b, &slot, &hidden, &used) < 4) continue;
+        std::string rest(line + used);
+        while (!rest.empty() && (rest.back() == '\n' || rest.back() == '\r')) rest.pop_back();
+        const size_t bar = rest.find('|');
+        r.uuid[0] = a; r.uuid[1] = b; r.slot = slot; r.hidden = hidden != 0;
+        r.templateId = rest.substr(0, bar);
+        r.name = bar == std::string::npos ? std::string() : rest.substr(bar + 1);
+        records.push_back(std::move(r));
+    }
+    fclose(f);
+    _wremove(ReloadStatePath().c_str());
+    RestoreLooks(records, false);
+    Log("hot reload: %zu looks", records.size());
+}
+#endif
 
 }
 
