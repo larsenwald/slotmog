@@ -1466,13 +1466,6 @@ const Badge* FocusedBadge(void* widget)
     return nullptr;
 }
 
-// cell width so we can center the label
-float CellWidth(void* cell)
-{
-    auto w = static_cast<const float*>(ValuePtr(cell, Id::NoesisWidthDP, 4));
-    return w && *w > 0 && *w < 1000 ? *w : 110.0f;
-}
-
 void UpdateHover(uint8_t* manager)
 {
     bool controller = false;
@@ -1508,19 +1501,12 @@ void UpdateHover(uint8_t* manager)
     }
     if (session.active && session.shown)
     {
-        if (session.hoveredCell && !session.hovered.empty())
+        // mouse only, controller already shows the item tooltip
+        if (!controller && haveCursor && session.hoveredCell && !session.hovered.empty())
         {
             key = session.hoveredCell;
             cellUuid = session.hovered;
-            if (controller)
-            {
-                if (!ToScreen(key, {CellWidth(key) / 2, 0}, anchor))
-                    key = nullptr;
-            }
-            else if (haveCursor)
-                anchor = cursor;
-            else
-                key = nullptr;
+            anchor = cursor;
         }
     }
     else if (controller)
