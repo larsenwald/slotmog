@@ -1260,6 +1260,169 @@ void UpdateBadges(uint8_t* manager)
     }
 }
 
+// Badge hover label: "Slotmogged to <look>" or "Hidden".
+// Can't use a ToolTip, only one shows at a time and the item already has one. So it's our own canvas in the
+// widget's root grid. Badges don't get mouse events so check the cursor against the bounds.
+constexpr char kHoverXaml[] = R"xaml(<Canvas
+  xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+  xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+  xmlns:ls="clr-namespace:ls;assembly=Code"
+  x:Name="SlotmogHoverCanvas" IsHitTestVisible="False" Focusable="False" Panel.ZIndex="1000">
+  <Grid x:Name="SlotmogHoverBox" Width="2000" Height="1000" Visibility="Collapsed">
+    <ls:LSNineSliceImage Style="{DynamicResource DefaultTooltip9Slice}" HorizontalAlignment="Center" VerticalAlignment="Bottom" MinWidth="0" MinHeight="0" Padding="86,66">
+      <StackPanel Orientation="Horizontal">
+        <TextBlock x:Name="SlotmogHoverPrefix" Text="Slotmogged to " Foreground="{DynamicResource TooltipColor.Secondary}" FontSize="{DynamicResource SmallFontSize}" TextWrapping="NoWrap"/>
+        <TextBlock x:Name="SlotmogHoverName" Foreground="{DynamicResource LS_tint100}" FontSize="{DynamicResource SmallFontSize}" TextWrapping="NoWrap"/>
+      </StackPanel>
+    </ls:LSNineSliceImage>
+  </Grid>
+</Canvas>)xaml";
+constexpr float kHoverBoxW = 2000, kHoverBoxH = 1000; // label goes at the bottom, centred
+constexpr float kHoverGap = 6;                        // gap
+constexpr ULONGLONG kHoverDwellMs = 300;
+
+struct Hover
+{
+    void* widget = nullptr; // only compared
+    void* canvas = nullptr; // retained
+    void* box = nullptr;    // canvas owns the rest
+    void* prefix = nullptr;
+    void* name = nullptr;
+    void* icon = nullptr; // the badge under the cursor (not retained), and since when
+    ULONGLONG since = 0;
+    int state = SlotNormal;
+    bool shown = false;
+    unsigned tries = 0;
+} hover;
+
+struct NsPoint
+{
+    float x, y;
+};
+using PointFromScreen_t = NsPoint* (*)(void* visual, NsPoint* out, const NsPoint* in);
+bool FromScreen(void* visual, NsPoint screen, NsPoint& local)
+{
+    auto fn = At<PointFromScreen_t>(Id::NoesisPointFromScreen);
+    if (!fn || !visual)
+        return false;
+    fn(visual, &local, &screen);
+    return local.x == local.x && local.y == local.y; // NaN = no transform yet
+}
+
+HWND GameWindow()
+{
+    static HWND hwnd = nullptr;
+    if (hwnd && IsWindow(hwnd))
+        return hwnd;
+    struct Find
+    {
+        DWORD pid;
+        HWND h;
+    } f{GetCurrentProcessId(), nullptr};
+    EnumWindows([](HWND h, LPARAM lp) -> BOOL
+                {
+        auto& f = *reinterpret_cast<Find*>(lp);
+        DWORD pid = 0;
+        GetWindowThreadProcessId(h, &pid);
+        wchar_t cls[32] = {};
+        if (pid == f.pid && GetClassNameW(h, cls, 32) && !wcscmp(cls, L"SDL_app")) { f.h = h; return FALSE; }
+        return TRUE; }, reinterpret_cast<LPARAM>(&f));
+    return hwnd = f.h;
+}
+
+// String with our own buffer. Noesis copies it so it never frees ours
+NsString StringOf(const std::string& text)
+{
+    if (text.size() <= 23)
+        return InlineString(text.c_str());
+    NsString s{};
+    s.size = static_cast<uint32_t>(text.size());
+    s.capacityFlags = s.size + 1;
+    s.heap = text.c_str();
+    return s;
+}
+
+// visible all the way up to top
+bool ShownOnScreen(void* v, void* top)
+{
+    for (int depth = 0; v && depth < 64; ++depth, v = Parent(v))
+    {
+        auto vis = static_cast<const int*>(ValuePtr(v, Id::NoesisVisibilityDP, 4));
+        if (vis && *vis != Visibility_Visible)
+            return false;
+        if (v == top)
+            return true;
+    }
+    return false;
+}
+
+void HideHover()
+{
+    if (hover.shown && hover.box)
+        ClearAnimated(hover.box, Id::NoesisVisibilityDP);
+    hover.shown = false;
+    hover.icon = nullptr;
+}
+
+void DropHover()
+{
+    HideHover();
+    Release(hover.canvas);
+    hover = {};
+}
+
+bool BuildHover(void* widget)
+{
+    void* grid = widget; // first Grid down ("bgFade" on mouse)
+    for (int depth = 0; grid && depth < 4 && (grid == widget || !IsType(grid, "Grid")); ++depth)
+        grid = ChildCount(grid) ? Child(grid, 0) : nullptr;
+    if (!grid || !IsType(grid, "Grid"))
+        return false;
+    void* canvas = FindNamed(grid, "SlotmogHoverCanvas");
+    if (canvas)
+        AddRef(canvas); // left from last time
+    else
+    {
+        void* children = At<Getter>(Id::GetChildren)(grid);
+        if (!children)
+            return false;
+        At<void** (*)(void**, const char*)>(Id::ParseXaml)(&canvas, kHoverXaml);
+        if (!canvas || !IsType(canvas, "Canvas"))
+        {
+            log("picker: hover label did not parse");
+            Release(canvas);
+            return false;
+        }
+        At<int (*)(void*, void*)>(Id::CollectionAdd)(children, canvas);
+    }
+    auto find = At<void* (*)(void*, const char*)>(Id::FindName);
+    hover.canvas = canvas;
+    hover.box = find(canvas, "SlotmogHoverBox");
+    hover.prefix = find(canvas, "SlotmogHoverPrefix");
+    hover.name = find(canvas, "SlotmogHoverName");
+    if (!hover.box || !hover.prefix || !hover.name)
+    {
+        log("picker: hover label parts missing");
+        Release(hover.canvas);
+        hover.canvas = hover.box = hover.prefix = hover.name = nullptr;
+        return false;
+    }
+    return true;
+}
+
+// local -> screen by inverting PointFromScreen with two samples
+bool ToScreen(void* visual, NsPoint local, NsPoint& screen)
+{
+    NsPoint a, b;
+    if (!FromScreen(visual, {0, 0}, a) || !FromScreen(visual, {1000, 1000}, b))
+        return false;
+    const float sx = (b.x - a.x) / 1000, sy = (b.y - a.y) / 1000;
+    if (sx == 0 || sy == 0)
+        return false;
+    screen = {(local.x - a.x) / sx, (local.y - a.y) / sy};
+    return true;
+}
+
 #ifndef SLOTMOG_RELEASE
 bool devCmdLogRequest = false;
 void DevCmdLogNow(uint8_t* manager)
