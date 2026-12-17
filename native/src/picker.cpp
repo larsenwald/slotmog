@@ -547,7 +547,9 @@ void* NewListLike(void* model)
 
 // Our own item list for the pop-out: party inventory, bags and camp chests that fit the slot.
 // The game's list is filtered by slot type and right after opening it can still have the whole inventory in it.
-void AddSlots(void* inventory, std::vector<void*>& out, std::set<std::string>& seen)
+void AddInventories(void* owner, std::vector<void*>& out, std::set<std::string>& seen, int depth = 0);
+// bags in bags too, most camp chests are just bags
+void AddSlots(void* inventory, std::vector<void*>& out, std::set<std::string>& seen, int depth = 0)
 {
     Component slots;
     if (inventory && IsType(inventory, "ls.VMInventory"))
@@ -559,6 +561,8 @@ void AddSlots(void* inventory, std::vector<void*>& out, std::set<std::string>& s
         if (slot && IsType(slot, "ls.VMInventorySlot"))
             ReadComponent(slot, "Object", item);
         std::string uuid = item.ptr && IsType(item.ptr, "ls.VMItem") ? Uuid(item.ptr) : std::string();
+        if (!uuid.empty() && depth < 3)
+            AddInventories(item.ptr, out, seen, depth + 1); // bag
         const uint64_t handle = uuid.empty() || seen.count(uuid) ? 0 : ItemHandle(item.ptr);
         if (handle && cb.allowed && cb.allowed(session.chr, session.slot, handle, uuid.c_str()))
         {
@@ -571,7 +575,7 @@ void AddSlots(void* inventory, std::vector<void*>& out, std::set<std::string>& s
     }
 }
 // owner.Inventories
-void AddInventories(void* owner, std::vector<void*>& out, std::set<std::string>& seen)
+void AddInventories(void* owner, std::vector<void*>& out, std::set<std::string>& seen, int depth)
 {
     Component inventories;
     if (owner)
@@ -579,7 +583,7 @@ void AddInventories(void* owner, std::vector<void*>& out, std::set<std::string>&
     for (int j = 0, m = ListSize(inventories.ptr); j < m; ++j)
     {
         void* inv = ListItem(inventories.ptr, j);
-        AddSlots(inv, out, seen);
+        AddSlots(inv, out, seen, depth);
         Release(inv);
     }
 }
