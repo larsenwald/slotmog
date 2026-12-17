@@ -1737,17 +1737,22 @@ void WaitForGameStartup() {
 void LoadReloadState();
 #endif
 
-DWORD WINAPI Init(LPVOID) {
+bool Start() {   // false = stay off
     wchar_t buf[MAX_PATH];
     GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
     g_dir = std::wstring(buf) + L"\\Slotmog";
     CreateDirectoryW(g_dir.c_str(), nullptr);
-    g_log = _wfopen((g_dir + L"\\slotmog.log").c_str(), L"a");
+    g_log = _wfopen((g_dir + L"\\slotmog.log").c_str(), 
+#ifdef SLOTMOG_RELEASE
+        L"w");   // new log every launch
+#else
+        L"a");   // dev appends
+#endif
     g_base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
     Log("---- Slotmog %s loaded, base %p", SLOTMOG_FLAVOR, (void*)g_base);
     if (!game_addresses::Resolve(g_base, &Log)) {
         Log("missing addresses, not starting");
-        return 0;
+        return false;
     }
     g_tidReservedFor = reinterpret_cast<uint16_t*>(game_addresses::ComponentTypeId("eoc::user::ReservedForComponent", &Log));
     if (g_tidReservedFor) Log("party ownership: found (%p)", (void*)((uintptr_t)g_tidReservedFor - g_base));
@@ -1755,7 +1760,7 @@ DWORD WINAPI Init(LPVOID) {
     g_tidDye = reinterpret_cast<uint16_t*>(game_addresses::ComponentTypeId("eoc::item::DyeComponent", &Log));
     Log("dyes: %s", g_tidDye ? "found" : "not found");
     WaitForGameStartup();
-    if (MH_Initialize() != MH_OK) { Log("MH_Initialize failed"); return 0; }
+    if (MH_Initialize() != MH_OK) { Log("MH_Initialize failed"); return false; }
     struct { AddressId address; void* hk; void** orig; const char* name; } hooks[] = {
         { RVA_SlotMaskCallback, (void*)&hk_SlotMaskCallback, (void**)&o_SlotMaskCallback, "slot mask callback" },
         { RVA_EquipVisualBuild, (void*)&hk_EquipVisualBuild, (void**)&o_EquipVisualBuild, "paperdoll equipment visual builder" },
@@ -1773,21 +1778,21 @@ DWORD WINAPI Init(LPVOID) {
     };
     for (auto& m : hooks) {
         void* tgt = At<void*>(m.address);
-        if (MH_CreateHook(tgt, m.hk, m.orig) != MH_OK) { Log("%s: hook failed", m.name); MH_RemoveHook(MH_ALL_HOOKS); return 0; }
+        if (MH_CreateHook(tgt, m.hk, m.orig) != MH_OK) { Log("%s: hook failed", m.name); MH_RemoveHook(MH_ALL_HOOKS); return false; }
     }
 #ifndef SLOTMOG_RELEASE
     empty_slots::SetLog(&Log);
 #endif
-    if (!empty_slots::InstallDyes()) { Log("dyes: hook setup failed"); MH_RemoveHook(MH_ALL_HOOKS); return 0; }
+    if (!empty_slots::InstallDyes()) { Log("dyes: hook setup failed"); MH_RemoveHook(MH_ALL_HOOKS); return false; }
     if (!empty_slots::Install({ &FindEmptySlotLooks, &GetCampMode, &HeldTwoHanded, &SelectedWeaponSet, &MakeFixedString, &ItemTemplates, &ItemType, &TwoHandedType, &CrossmogItem })) {
         Log("empty slots: hook setup failed");
         MH_RemoveHook(MH_ALL_HOOKS);
-        return 0;
+        return false;
     }
     if (!save_looks::Install(&CaptureLooks, &RestoreLooks, &Log)) {
         Log("per-save: hook setup failed");
         MH_RemoveHook(MH_ALL_HOOKS);
-        return 0;
+        return false;
     }
     if (!net_sync::Install({ &CaptureLooks, &ApplyHostList, &ApplyPeerOp, &EditableBy, &ApplyEditable, &Log }, g_dir))
         Log("net: co-op sync unavailable");
@@ -1801,13 +1806,45 @@ DWORD WINAPI Init(LPVOID) {
     if (MH_EnableHook(MH_ALL_HOOKS) != MH_OK) {
         save_looks::DisableSessionHook();
         Log("enable hooks failed");
-        return 0;
+        return false;
     }
     Log("hooks enabled");
 #ifndef SLOTMOG_RELEASE
     LoadReloadState();
     g_cmdThread = CreateThread(nullptr, 0, CmdThread, nullptr, 0, nullptr);
 #endif
+    return true;
+}
+
+// tell people once per game build if a patch broke us. own thread so the game keeps going
+void Notice(const wchar_t* text) {
+    wchar_t exe[MAX_PATH];
+    WIN32_FILE_ATTRIBUTE_DATA a{};
+    if (!GetModuleFileNameW(nullptr, exe, MAX_PATH) || !GetFileAttributesExW(exe, GetFileExInfoStandard, &a)) return;
+    char stamp[64];
+    snprintf(stamp, sizeof stamp, "%08lx%08lx %08lx", a.ftLastWriteTime.dwHighDateTime, a.ftLastWriteTime.dwLowDateTime, a.nFileSizeLow);
+    const std::wstring path = g_dir + L"\\notice.txt";
+    char seen[64] = {};
+    if (FILE* f = _wfopen(path.c_str(), L"r")) { fgets(seen, sizeof seen, f); fclose(f); }
+    if (!strcmp(seen, stamp)) return;   // told them already
+    if (FILE* f = _wfopen(path.c_str(), L"w")) { fputs(stamp, f); fclose(f); }
+    WaitForGameStartup();
+    static std::wstring message;
+    message = text;
+    if (HANDLE t = CreateThread(nullptr, 0, [](LPVOID) -> DWORD {
+            MessageBoxW(nullptr, message.c_str(), L"Slotmog", MB_OK | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND);
+            return 0;
+        }, nullptr, 0, nullptr)) CloseHandle(t);
+}
+
+DWORD WINAPI Init(LPVOID) {
+    if (!Start()) {
+        if (!g_dir.empty())
+            Notice(L"Slotmog doesn't work with this version of the game yet.\n\n"
+                   L"Your saves are fine and your looks come back after an update.");
+    } else if (!g_pickerInstalled)
+        Notice(L"Slotmog: Change Appearance isn't available on this version of Baldur's Gate 3 yet.\n\n"
+               L"Looks you already set still show, you just can't change them.");
     return 0;
 }
 

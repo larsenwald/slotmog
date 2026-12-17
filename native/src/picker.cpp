@@ -1003,20 +1003,37 @@ void Tick(uint8_t* manager)
 }
 
 // Mirror badges.
-// Uses the magic mirror marker in the "StatusIcon" Image every slot template already has. Animation layer so it cleans
-// up. Controller has no StatusIcon but every slot has an unused "InstrumentVisibility" image, so we steal that one and
-// move it to the top right.
+// slots already have an unused "StatusIcon" image. on controller it's "InstrumentVisibility"
 struct Badge
 {
     void* icon = nullptr;
     int slot = -1;
     uint64_t chr = 0;
     int state = SlotNormal;
+    void* overlay = nullptr;
+    void* overlayParent = nullptr;
 };
-std::vector<Badge> badges;    // retained
-void* mirrorImage = nullptr;  // retained, "MarkerSpecialItemMagicMirror"
-void* hiddenImage = nullptr;  // crossed out eye from the helmet toggle, retained
-void* hiddenImageC = nullptr; // retained: the controller sheet's crossed-out eye (c_ico_visibility_None)
+void* BadgeElement(const Badge& b)
+{
+    return b.overlay ? b.overlay : b.icon;
+}
+std::vector<Badge> badges;   // retained
+void* mirrorImage = nullptr; // retained, "MarkerSpecialItemMagicMirror"
+// Hidden = Sleep spell icon in gold. Icon is the opacity mask on a gradient square. No DrawingImage in this Noesis so it
+// can't just be a Source. %g size, %g top and right margin
+constexpr char kHiddenXaml[] = R"xaml(<Rectangle xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+  Width="%g" Height="%g" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,%g,%g,0" IsHitTestVisible="False">
+  <Rectangle.Fill>
+    <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+      <GradientStop Color="#FFF6E2AE" Offset="0"/>
+      <GradientStop Color="#FFD9B064" Offset="0.55"/>
+      <GradientStop Color="#FFB07F38" Offset="1"/>
+    </LinearGradientBrush>
+  </Rectangle.Fill>
+  <Rectangle.OpacityMask>
+    <ImageBrush Stretch="Uniform" ImageSource="pack://application:,,,/Core;component/Assets/ControllerUIIcons/skills_png/Spell_Enchantment_Sleep.png"/>
+  </Rectangle.OpacityMask>
+</Rectangle>)xaml";
 int badgeFrame = 0;
 int badgeFastFrames = 0;        // run every frame for a bit after opening
 void* badgeWidget = nullptr;    // only compared
@@ -1050,10 +1067,50 @@ constexpr int Stretch_Uniform = 2; // None 0, Fill 1, Uniform 2
 
 void ClearBadge(Badge& b)
 {
-    for (Id id : {Id::NoesisVisibilityDP, Id::NoesisImageSourceDP, Id::NoesisWidthDP, Id::NoesisHeightDP,
-                  Id::NoesisMarginDP, Id::NoesisImageStretchDP})
-        ClearAnimated(b.icon, id);
+    if (b.overlay)
+    {
+        if (void* children = At<Getter>(Id::GetChildren)(b.overlayParent))
+            At<void (*)(void*, void*)>(Id::CollectionRemove)(children, b.overlay);
+        Release(b.overlay);
+        Release(b.overlayParent);
+    }
+    else
+    {
+        for (Id id : {Id::NoesisVisibilityDP, Id::NoesisImageSourceDP, Id::NoesisWidthDP, Id::NoesisHeightDP,
+                      Id::NoesisMarginDP, Id::NoesisImageStretchDP})
+            ClearAnimated(b.icon, id);
+    }
     Release(b.icon);
+}
+
+// goes on top in the badge image's parent
+bool AddHiddenMark(Badge& b, bool controller)
+{
+    void* parent = Parent(b.icon);
+    void* children = parent && IsType(parent, "Grid") ? At<Getter>(Id::GetChildren)(parent) : nullptr;
+    if (!children)
+        return false;
+    const float size = controller ? kBadgeSizeC : kBadgeSize, inset = controller ? 6.0f : 5.0f;
+    char xaml[sizeof kHiddenXaml + 64];
+    std::snprintf(xaml, sizeof xaml, kHiddenXaml, size, size, inset, inset);
+    void* mark = nullptr;
+    At<void** (*)(void**, const char*)>(Id::ParseXaml)(&mark, xaml);
+    if (!mark || !IsType(mark, "Rectangle"))
+    {
+        static bool logged = false;
+        if (!logged)
+        {
+            logged = true;
+            log("picker: hidden mark didn't parse (%s)", mark ? TypeName(mark) : "null");
+        }
+        Release(mark);
+        return false;
+    }
+    At<int (*)(void*, void*)>(Id::CollectionAdd)(children, mark);
+    b.overlay = mark; // ref from the parse is ours
+    b.overlayParent = parent;
+    AddRef(parent);
+    return true;
 }
 
 void ClearBadges()
@@ -1093,59 +1150,6 @@ void FindAllNamed(void* v, const char* name, std::vector<void*>& out, int depth 
 
 constexpr bool kBadges = true;
 
-// Boxed<String>: BaseComponent (vtable, refcount) then the String
-std::string BoxedString(void* boxed)
-{
-    const char* type = boxed ? TypeName(boxed) : nullptr;
-    return type && std::strstr(type, "String") ? ReadString(static_cast<uint8_t*>(boxed) + 0x10) : std::string();
-}
-
-// No global resource for the crossed out eye. It's set by a DataTrigger in the helmet's VisibilityButton template, in the
-// Setter's Style as Resources["IconNormal"].
-void* FindHiddenEye(void* widget)
-{
-    std::vector<void*> buttons;
-    FindAllNamed(widget, "VisibilityButton", buttons);
-    for (void* button : buttons)
-    {
-        auto tp = static_cast<void**>(ValuePtr(button, Id::NoesisControlTemplateDP, 8));
-        Component triggers;
-        if (tp && *tp)
-            ReadComponent(*tp, "Triggers", triggers);
-        for (int i = 0, n = ListSize(triggers.ptr); i < n; ++i)
-        {
-            void* trigger = ListItem(triggers.ptr, i);
-            Component value, setters, setter, style, resources;
-            if (trigger)
-                ReadComponent(trigger, "Value", value);
-            if (BoxedString(value.ptr) == "Hidden")
-            {
-                ReadComponent(trigger, "Setters", setters);
-                void* first = ListSize(setters.ptr) > 0 ? ListItem(setters.ptr, 0) : nullptr;
-                if (first)
-                    ReadComponent(first, "Value", style);
-                if (style.ptr && IsType(style.ptr, "Style"))
-                    ReadComponent(style.ptr, "Resources", resources);
-                void* out = nullptr;
-                if (resources.ptr)
-                {
-                    void* iface = static_cast<uint8_t*>(resources.ptr) + 0x10;
-                    if (!Virtual<bool (*)(void*, const char*, void**)>(iface, 6)(iface, "IconNormal", &out))
-                        out = nullptr;
-                }
-                Release(first);
-                Release(trigger);
-                if (out && IsType(out, "BitmapImage"))
-                    return out; // retained
-                Release(out);
-                continue;
-            }
-            Release(trigger);
-        }
-    }
-    return nullptr;
-}
-
 void* CharacterPanelWidget(uint8_t* manager, bool* controller = nullptr)
 {
     void* widget = nullptr;
@@ -1157,36 +1161,6 @@ void* CharacterPanelWidget(uint8_t* manager, bool* controller = nullptr)
                 widget = w;
     }
     return widget;
-}
-
-// Controller has no resource for it either. "VanityVisibility" shows it while the normal outfit is on, and an untouched
-// "InstrumentVisibility" has the plain eye. So if they differ that's our icon.
-void* FindHiddenMarkC(void* widget)
-{
-    std::vector<void*> vanity, instrument;
-    FindAllNamed(widget, "VanityVisibility", vanity);
-    FindAllNamed(widget, "InstrumentVisibility", instrument);
-    void* eye = nullptr;
-    for (void* image : instrument)
-    {
-        bool badged = false;
-        for (auto& b : badges)
-            if (b.icon == image)
-                badged = true;
-        auto source = badged ? nullptr : static_cast<void**>(ValuePtr(image, Id::NoesisImageSourceDP, 8));
-        if (source && *source)
-        {
-            eye = *source;
-            break;
-        }
-    }
-    if (!eye || vanity.empty())
-        return nullptr;
-    auto source = static_cast<void**>(ValuePtr(vanity[0], Id::NoesisImageSourceDP, 8));
-    if (!source || !*source || *source == eye || !IsType(*source, "BitmapImage"))
-        return nullptr;
-    AddRef(*source);
-    return *source;
 }
 
 void UpdateBadges(uint8_t* manager)
@@ -1232,20 +1206,6 @@ void UpdateBadges(uint8_t* manager)
     }
     if (mirrorImage == reinterpret_cast<void*>(1))
         return;
-    void*& hidden = controller ? hiddenImageC : hiddenImage;
-    if (!hidden)
-    { // keep looking, the toggle isn't always built yet
-        static bool missLogged[2] = {};
-        badgeStage = 6;
-        hidden = controller ? FindHiddenMarkC(widget) : FindHiddenEye(widget);
-        if (hidden)
-            log("picker: hidden eye %p (%s)", hidden, controller ? "controller" : "mouse");
-        else if (!missLogged[controller])
-        {
-            missLogged[controller] = true;
-            log("picker: no hidden eye on %s yet", controller ? "controller" : "mouse");
-        }
-    }
     // slot VMs (VMEquipment.Helmet etc)
     if (character.ptr)
         ReadComponent(character.ptr, "Equipment", equipment);
@@ -1288,8 +1248,6 @@ void UpdateBadges(uint8_t* manager)
             continue; // rings, amulet, instrument etc
         const uint64_t chr = Read<uint64_t>(vm, 0x120);
         int state = cb.slotState ? cb.slotState(chr, slot) : SlotNormal;
-        if (state == SlotHidden && !hidden)
-            state = SlotNormal;
         if (state != SlotNormal)
             want.push_back({icon, slot, chr, state});
     }
@@ -1325,7 +1283,16 @@ void UpdateBadges(uint8_t* manager)
         if (have)
             continue;
         badgeStage = 4;
-        void* image = w.state == SlotHidden ? hidden : mirrorImage;
+        if (w.state == SlotHidden)
+        {
+            if (AddHiddenMark(w, controller))
+            {
+                AddRef(w.icon);
+                badges.push_back(w);
+            }
+            continue;
+        }
+        void* image = mirrorImage;
         SetAnimated(w.icon, Id::NoesisImageSourceDP, &image); // address of the pointer again
         badgeStage = 5;
         const float* size = controller ? &kBadgeSizeC : &kBadgeSize;
@@ -1589,7 +1556,7 @@ void UpdateHover(uint8_t* manager)
     else if (controller)
     {
         badge = FocusedBadge(widget);
-        if (badge && !ToScreen(badge->icon, {kBadgeSizeC / 2, 0}, anchor))
+        if (badge && !ToScreen(BadgeElement(*badge), {kBadgeSizeC / 2, 0}, anchor))
             badge = nullptr;
     }
     else if (haveCursor)
@@ -1598,7 +1565,7 @@ void UpdateHover(uint8_t* manager)
         for (auto& b : badges)
         {
             NsPoint local;
-            if (FromScreen(b.icon, anchor, local) && local.x >= 0 && local.y >= 0 && local.x < kBadgeSize && local.y < kBadgeSize &&
+            if (FromScreen(BadgeElement(b), anchor, local) && local.x >= 0 && local.y >= 0 && local.x < kBadgeSize && local.y < kBadgeSize &&
                 ShownOnScreen(b.icon, widget))
             {
                 badge = &b;
@@ -1748,8 +1715,6 @@ void ShutdownNow()
     ClearBadges();
     DropHover();
     ReleaseImage(mirrorImage);
-    ReleaseImage(hiddenImage);
-    ReleaseImage(hiddenImageC);
 }
 
 // needs mx
