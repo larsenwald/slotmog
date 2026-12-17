@@ -362,6 +362,8 @@ struct Session
     std::string focused;            // controller: uuid of the focused item
     void* tooltipCommand = nullptr; // controller: ShowTooltipOnUIElementCommand
     void* selector = nullptr;       // controller: retained "EquipmentSelector"
+    void* hint = nullptr;           // controller: retained "ItemActionButton", the A hint
+    bool hintTried = false;
 };
 Session session;
 
@@ -423,10 +425,54 @@ void FlushFade()
     fade = {};
 }
 
+// The A hint says "Equip" on gear cells, which is wrong here. It's the button's Tag, a boxed string, and the
+// easiest way to get one is parsing a TextBlock.
+void* hintSource = nullptr; // retained
+constexpr char kHintXaml[] = R"xaml(<TextBlock xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" Tag="Apply Appearance"/>)xaml";
+void* HintText()
+{
+    if (!game_addresses::Address(Id::NoesisTagDP))
+        return nullptr;
+    if (!hintSource)
+        At<void** (*)(void**, const char*)>(Id::ParseXaml)(&hintSource, kHintXaml);
+    auto v = hintSource ? static_cast<void**>(ValuePtr(hintSource, Id::NoesisTagDP, 8)) : nullptr;
+    return v ? *v : nullptr;
+}
+void SetHint(void* widget)
+{
+    session.hintTried = true;
+    void* button = FindNamed(widget, "ItemActionButton");
+    void* text = button ? HintText() : nullptr;
+    if (!text)
+    {
+        log("picker: no A hint to relabel");
+        return;
+    }
+    SetAnimated(button, Id::NoesisTagDP, &text); // passed by address of the pointer
+    session.hint = button;
+    AddRef(button);
+}
+void RestoreHintSEH(void* button)
+{
+    __try
+    {
+        ClearAnimated(button, Id::NoesisTagDP);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        log("picker: crashed putting the A hint back");
+    }
+}
+
 void End(const char* why)
 {
     if (!session.active)
         return;
+    if (session.hint)
+    {
+        RestoreHintSEH(session.hint);
+        Release(session.hint);
+    }
     if (!session.hovered.empty() && cb.preview)
         cb.preview(session.chr, session.slot, 0, nullptr);
     FlushFade();
@@ -969,6 +1015,8 @@ void Tick(uint8_t* manager)
         SetAnimated(session.header, Id::NoesisTextBlockTextDP, &text);
         session.headerSet = true;
     }
+    if (session.controller && !session.hintTried)
+        SetHint(p.widget);
     if (!session.sourceBuilt)
         BuildSourceList(p);
 
@@ -1363,17 +1411,32 @@ constexpr char kHoverXaml[] = R"xaml(<Canvas
   xmlns:ls="clr-namespace:ls;assembly=Code"
   x:Name="SlotmogHoverCanvas" IsHitTestVisible="False" Focusable="False" Panel.ZIndex="1000">
   <Grid x:Name="SlotmogHoverBox" Width="2000" Height="1000" Visibility="Collapsed">
-    <ls:LSNineSliceImage Style="{DynamicResource DefaultTooltip9Slice}" HorizontalAlignment="Center" VerticalAlignment="Bottom" MinWidth="0" MinHeight="0" Padding="86,66">
-      <StackPanel Orientation="Horizontal">
-        <TextBlock x:Name="SlotmogHoverPrefix" Text="Slotmogged to " Foreground="{DynamicResource TooltipColor.Secondary}" FontSize="{DynamicResource SmallFontSize}" TextWrapping="NoWrap"/>
-        <TextBlock x:Name="SlotmogHoverName" Foreground="{DynamicResource LS_tint100}" FontSize="{DynamicResource SmallFontSize}" TextWrapping="NoWrap"/>
-      </StackPanel>
-    </ls:LSNineSliceImage>
+    <Rectangle x:Name="SlotmogHoverBelow" Visibility="Collapsed" Width="0" Height="0"/>
+    <Border HorizontalAlignment="Center">
+      <Border.Style>
+        <Style TargetType="Border">
+          <Setter Property="VerticalAlignment" Value="Bottom"/>
+          <Style.Triggers>
+            <DataTrigger Binding="{Binding Visibility, ElementName=SlotmogHoverBelow}" Value="Visible">
+              <Setter Property="VerticalAlignment" Value="Top"/>
+            </DataTrigger>
+          </Style.Triggers>
+        </Style>
+      </Border.Style>
+      <ls:LSNineSliceImage Style="{DynamicResource DefaultTooltip9Slice}" MinWidth="0" MinHeight="0" Padding="86,66">
+        <StackPanel Orientation="Horizontal">
+          <TextBlock x:Name="SlotmogHoverPrefix" Text="Slotmogged to " Foreground="{DynamicResource TooltipColor.Secondary}" FontSize="{DynamicResource SmallFontSize}" TextWrapping="NoWrap"/>
+          <TextBlock x:Name="SlotmogHoverName" Foreground="{DynamicResource LS_tint100}" FontSize="{DynamicResource SmallFontSize}" TextWrapping="NoWrap"/>
+        </StackPanel>
+      </ls:LSNineSliceImage>
+    </Border>
   </Grid>
 </Canvas>)xaml";
-constexpr float kHoverBoxW = 2000, kHoverBoxH = 1000; // label goes at the bottom, centred
+constexpr float kHoverBoxW = 2000, kHoverBoxH = 1000; // label sits at the bottom of this (top if
+                                                      // SlotmogHoverBelow)
 constexpr float kHoverGap = 6;                        // gap
 constexpr ULONGLONG kHoverDwellMs = 300;
+constexpr float kCellC = 124; // 120 + 2 each side
 
 struct Hover
 {
@@ -1382,6 +1445,8 @@ struct Hover
     void* box = nullptr;    // canvas owns the rest
     void* prefix = nullptr;
     void* name = nullptr;
+    void* below = nullptr; // label goes under instead of over
+    bool isBelow = false;
     void* icon = nullptr; // what we're hovering and since when. not retained
     std::string item;     // item uuid, cells get recycled
     ULONGLONG since = 0;
@@ -1467,6 +1532,8 @@ void HideHover()
 void DropHover()
 {
     HideHover();
+    if (hover.below && hover.isBelow)
+        ClearAnimated(hover.below, Id::NoesisVisibilityDP);
     Release(hover.canvas);
     hover = {};
 }
@@ -1500,11 +1567,12 @@ bool BuildHover(void* widget)
     hover.box = find(canvas, "SlotmogHoverBox");
     hover.prefix = find(canvas, "SlotmogHoverPrefix");
     hover.name = find(canvas, "SlotmogHoverName");
-    if (!hover.box || !hover.prefix || !hover.name)
+    hover.below = find(canvas, "SlotmogHoverBelow");
+    if (!hover.box || !hover.prefix || !hover.name || !hover.below)
     {
         log("picker: hover label parts missing");
         Release(hover.canvas);
-        hover.canvas = hover.box = hover.prefix = hover.name = nullptr;
+        hover.canvas = hover.box = hover.prefix = hover.name = hover.below = nullptr;
         return false;
     }
     return true;
@@ -1573,6 +1641,7 @@ void UpdateHover(uint8_t* manager)
     NsPoint anchor{};
     NsPoint cursor{};
     bool haveCursor = false;
+    bool below = false; // top row, put it under so it doesn't cover the title
     if (!controller)
     {
         POINT p;
@@ -1592,8 +1661,15 @@ void UpdateHover(uint8_t* manager)
             // 120 + 2 each side again (PreloadedCharacterPanel_c)
             if (controller)
             {
+                NsPoint inList;
                 if (!ToScreen(key, {62, 0}, anchor))
                     key = nullptr;
+                else if (FromScreen(session.list, anchor, inList) && inList.y < kCellC / 2)
+                {
+                    below = true;
+                    if (!ToScreen(key, {62, kCellC}, anchor))
+                        key = nullptr;
+                }
             }
             else if (haveCursor)
                 anchor = cursor;
@@ -1664,10 +1740,15 @@ void UpdateHover(uint8_t* manager)
         SetAnimatedVisibility(hover.box, Visibility_Visible);
         hover.shown = true;
     }
+    if (below != hover.isBelow)
+    {
+        SetAnimatedVisibility(hover.below, below ? Visibility_Visible : Visibility_Collapsed);
+        hover.isBelow = below;
+    }
     NsPoint at;
     if (!FromScreen(hover.canvas, anchor, at))
         return;
-    const float margin[4] = {at.x - kHoverBoxW / 2, at.y - kHoverBoxH - kHoverGap, 0, 0};
+    const float margin[4] = {at.x - kHoverBoxW / 2, below ? at.y + kHoverGap : at.y - kHoverBoxH - kHoverGap, 0, 0};
     SetAnimated(hover.box, Id::NoesisMarginDP, margin);
 }
 
@@ -1763,6 +1844,8 @@ void ShutdownNow()
     ClearBadges();
     DropHover();
     ReleaseImage(mirrorImage);
+    Release(hintSource);
+    hintSource = nullptr;
 }
 
 // needs mx
