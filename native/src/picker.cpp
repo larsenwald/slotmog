@@ -331,6 +331,7 @@ struct Request
     uint64_t chr = 0;
     int slot = -1;
     std::string uuid;
+    int mode = ModeLook;
 };
 Request request;
 
@@ -339,6 +340,7 @@ struct Session
     bool active = false;
     uint64_t chr = 0;
     int slot = -1;
+    int mode = ModeLook;
     std::string chrUuid;
     int frames = 0;
     bool shown = false; // we've actually seen it open on our slot
@@ -427,15 +429,18 @@ void FlushFade()
 
 // The A hint says "Equip" on gear cells, which is wrong here. It's the button's Tag, a boxed string, and the
 // easiest way to get one is parsing a TextBlock.
-void* hintSource = nullptr; // retained
-constexpr char kHintXaml[] = R"xaml(<TextBlock xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" Tag="Apply Appearance"/>)xaml";
+void* hintSource[2] = {}; // retained
+constexpr const char* kHintXaml[2] = {
+    R"xaml(<TextBlock xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" Tag="Apply Appearance"/>)xaml",
+    R"xaml(<TextBlock xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" Tag="Apply Dye"/>)xaml"};
 void* HintText()
 {
     if (!game_addresses::Address(Id::NoesisTagDP))
         return nullptr;
-    if (!hintSource)
-        At<void** (*)(void**, const char*)>(Id::ParseXaml)(&hintSource, kHintXaml);
-    auto v = hintSource ? static_cast<void**>(ValuePtr(hintSource, Id::NoesisTagDP, 8)) : nullptr;
+    void*& source = hintSource[session.mode == ModeDye ? 1 : 0];
+    if (!source)
+        At<void** (*)(void**, const char*)>(Id::ParseXaml)(&source, kHintXaml[session.mode == ModeDye ? 1 : 0]);
+    auto v = source ? static_cast<void**>(ValuePtr(source, Id::NoesisTagDP, 8)) : nullptr;
     return v ? *v : nullptr;
 }
 void SetHint(void* widget)
@@ -912,6 +917,7 @@ void StartRequested(uint8_t* manager, const Request& r)
     session.chr = r.chr;
     session.slot = r.slot;
     session.chrUuid = r.uuid;
+    session.mode = r.mode;
     session.slotVm = slotVm.ptr;
     AddRef(slotVm.ptr);
     session.useCommand = CommandInterface(p.dc, "UseGameObject");
@@ -1019,7 +1025,7 @@ void Tick(uint8_t* manager)
 
     if (!session.headerSet)
     {
-        NsString text = InlineString("Choose Appearance");
+        NsString text = InlineString(session.mode == ModeDye ? "Choose Dye" : "Choose Appearance");
         SetAnimated(session.header, Id::NoesisTextBlockTextDP, &text);
         session.headerSet = true;
     }
@@ -1473,6 +1479,7 @@ struct Hover
     bool isBelow = false;
     void* icon = nullptr; // what we're hovering and since when. not retained
     std::string item;     // item uuid, cells get recycled
+    std::string text;     // text can change while hovering (dye etc)
     ULONGLONG since = 0;
     int state = SlotNormal;
     bool shown = false;
@@ -1739,6 +1746,12 @@ void UpdateHover(uint8_t* manager)
     if (now - hover.since < kHoverDwellMs)
         return;
 
+    if (hover.shown && badge && badge->state != SlotHidden && cb.lookName)
+    {
+        char name[256] = {};
+        if (cb.lookName(badge->chr, badge->slot, name, sizeof name) && hover.text != name)
+            hover.shown = false;
+    }
     if (!hover.shown)
     {
         char name[256] = {};
@@ -1753,8 +1766,8 @@ void UpdateHover(uint8_t* manager)
         }
         else if (!(cb.itemName && cb.itemName(HandleOf(cellUuid), cellUuid.c_str(), name, sizeof name)))
             return;
-        const std::string text(name);
-        NsString s = StringOf(text);
+        hover.text = name;
+        NsString s = StringOf(hover.text);
         SetAnimated(hover.name, Id::NoesisTextBlockTextDP, &s);
         SetAnimatedVisibility(hover.prefix, prefix ? Visibility_Visible : Visibility_Collapsed);
         SetAnimatedVisibility(hover.box, Visibility_Visible);
@@ -1864,8 +1877,11 @@ void ShutdownNow()
     ClearBadges();
     DropHover();
     ReleaseImage(mirrorImage);
-    Release(hintSource);
-    hintSource = nullptr;
+    for (void*& h : hintSource)
+    {
+        Release(h);
+        h = nullptr;
+    }
 }
 
 // needs mx
@@ -2040,7 +2056,7 @@ bool Shutdown(unsigned timeoutMs)
     return shutdownState == 2;
 }
 
-void Open(uint64_t chr, const char* uuid, int slot)
+void Open(uint64_t chr, const char* uuid, int slot, int mode)
 {
     if (!installed || !uuid || std::strlen(uuid) != 36 || !SlotProperty(slot))
     {
@@ -2052,6 +2068,7 @@ void Open(uint64_t chr, const char* uuid, int slot)
     request.chr = chr;
     request.slot = slot;
     request.uuid = uuid;
+    request.mode = mode;
 }
 
 bool Active()

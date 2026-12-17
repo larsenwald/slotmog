@@ -898,6 +898,9 @@ void RefreshSlot(uint64_t chr, int slot) {
     g_pdSlots[chr].push_back((uint8_t)slot);
 }
 
+// mode of whatever is open
+std::atomic<int> g_pickMode{ picker::ModeLook };
+
 // no item = stop. game thread, needs g_mx
 void SetPreview(uint64_t chr, int slot, uint64_t itemHandle, std::string const& itemUuid) {
     if (g_preview.active) {
@@ -927,7 +930,7 @@ void ChooseItem(uint64_t chr, int slot, uint64_t itemHandle, std::string const& 
 
 // picker callbacks, UI thread. preview/choose go through the queue. allowed gets asked for every cell so it's cached
 // while the picker is open on one slot
-struct PickCache { uint64_t chr = 0; int slot = -1; bool worn = false; std::map<std::string, bool> items; };
+struct PickCache { uint64_t chr = 0; int slot = -1; int mode = 0; bool worn = false; std::map<std::string, bool> items; };
 PickCache g_pickCache;
 
 void PickerPreview(uint64_t chr, int slot, uint64_t item, const char* uuid) {

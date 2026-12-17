@@ -13,6 +13,12 @@ enum SlotState
     SlotLook = 1,
     SlotHidden = 2
 };
+// gear, or dyes for the current look ("Choose Dye"). Callbacks use the mode it was opened with
+enum Mode
+{
+    ModeLook = 0,
+    ModeDye = 1
+};
 
 struct Callbacks
 {
@@ -30,8 +36,8 @@ struct Callbacks
 };
 
 using Logger = void (*)(const char*, ...);
-bool Install(const Callbacks&, Logger);                                   // MinHook has to be initialised, caller enables hooks. false = feature off
-void Open(uint64_t characterHandle, const char* characterUuid, int slot); // any thread
+bool Install(const Callbacks&, Logger);                                                        // MinHook has to be initialised, caller enables hooks. false = feature off
+void Open(uint64_t characterHandle, const char* characterUuid, int slot, int mode = ModeLook); // any thread
 bool Active();
 bool Usable();                                   // installed and the property check didn't fail
 void DevVisibility(const char* name, int value); // dev, -1 clears
