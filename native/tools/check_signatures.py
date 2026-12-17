@@ -9,7 +9,7 @@ text = next(s for s in pe.sections if s.Name.startswith(b'.text'))
 code = text.get_data()[:text.Misc_VirtualSize]
 bad = 0
 for line in open(inc, encoding='utf-8'):
-    m = re.match(r'SIG\((\w+), (Direct|Rip), (\d+), (0x\w+), [01], "([0-9A-F? ]+)"\)', line)
+    m = re.match(r'SIG\((\w+), (Direct|Rip), (\d+), (0x\w+), [012], "([0-9A-F? ]+)"\)', line)
     if not m:
         if line.strip() and not line.startswith('//'):
             print('???', line.strip())
