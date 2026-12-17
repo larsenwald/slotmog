@@ -29,9 +29,12 @@ constexpr Signature signatures[]{
 #else
 #define SIGNATURE_1(name, mode, offset, pattern) {#name, pattern, Mode::mode, offset, true},
 #endif
+// 2: always optional
+#define SIGNATURE_2(name, mode, offset, pattern) {#name, pattern, Mode::mode, offset, true},
 #define SIG(name, mode, offset, steam, probe, pattern) SIGNATURE_##probe(name, mode, offset, pattern)
 #include "game_signatures.inc"
 #undef SIG
+#undef SIGNATURE_2
 #undef SIGNATURE_1
 #undef SIGNATURE_0
 };
