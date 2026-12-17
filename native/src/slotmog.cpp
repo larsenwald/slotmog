@@ -357,9 +357,14 @@ uint32_t g_comboCount = 0;
 void LoadGameDyes() {   // needs g_mx. cheap if nothing changed
     auto slot = game_addresses::Address(AddressId::RPGStatsPtr) ? At<uint8_t**>(AddressId::RPGStatsPtr) : nullptr;
     const uint8_t* stats = slot && Readable(slot, 8) ? *slot : nullptr;
-    if (!stats) return;
+    static bool told = false;
+    if (!stats) { if (!told) { told = true; Log("dyes: no recipes, base game only"); } return; }
     if (g_comboManager && Readable(g_comboManager + 0x14, 4) && *reinterpret_cast<const uint32_t*>(g_comboManager + 0x14) == g_comboCount)
         return;
+    static ULONGLONG lastSearch = 0;   // don't redo a failed search for every single cell
+    const ULONGLONG now = GetTickCount64();
+    if (!g_comboManager && lastSearch && now - lastSearch < 5000) return;
+    lastSearch = now;
     static DyeRecipe recipes[4096];
     for (size_t off = 0x100; off < 0x800; off += 8) {
         if (!Readable(stats + off, 8)) break;
@@ -373,6 +378,7 @@ void LoadGameDyes() {   // needs g_mx. cheap if nothing changed
         Log("dyes: %d (+0x%zx, %u recipes)", n, off, g_comboCount);
         return;
     }
+    if (!told) { told = true; Log("dyes: can't read the recipes, base game only"); }
 }
 
 // false if it's not a dye. game's recipes first, then the vanilla table

@@ -20,6 +20,7 @@ struct Signature {
     Mode mode;
     uint8_t offset;
     bool probe;
+    bool optional = false;   // a miss doesn't fail the scan
 };
 
 constexpr Signature signatures[]{
@@ -30,7 +31,7 @@ constexpr Signature signatures[]{
 #define SIGNATURE_1(name, mode, offset, pattern) {#name, pattern, Mode::mode, offset, true},
 #endif
 // 2: always optional
-#define SIGNATURE_2(name, mode, offset, pattern) {#name, pattern, Mode::mode, offset, true},
+#define SIGNATURE_2(name, mode, offset, pattern) {#name, pattern, Mode::mode, offset, false, true},
 #define SIG(name, mode, offset, steam, probe, pattern) SIGNATURE_##probe(name, mode, offset, pattern)
 #include "game_signatures.inc"
 #undef SIG
@@ -90,10 +91,9 @@ bool Matches(Pattern const& p, const uint8_t* at) {
 
 bool Required(Signature const& signature) {
 #if defined(SLOTMOG_NOESIS_PROBE) && !defined(SLOTMOG_RELEASE)
-    (void)signature;
-    return true;
+    return !signature.optional;
 #else
-    return !signature.probe;
+    return !signature.probe && !signature.optional;
 #endif
 }
 
