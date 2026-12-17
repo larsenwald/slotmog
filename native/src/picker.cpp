@@ -1083,13 +1083,24 @@ void ClearBadge(Badge& b)
     Release(b.icon);
 }
 
-// goes on top in the badge image's parent
+// goes on top in the Grid with the badge image
 bool AddHiddenMark(Badge& b, bool controller)
 {
+    // mouse: StatusIcon's Grid. controller: one further up
     void* parent = Parent(b.icon);
+    for (int up = 0; parent && up < 3 && !IsType(parent, "Grid"); ++up)
+        parent = Parent(parent);
     void* children = parent && IsType(parent, "Grid") ? At<Getter>(Id::GetChildren)(parent) : nullptr;
     if (!children)
+    {
+        static bool logged[2] = {};
+        if (!logged[controller])
+        {
+            logged[controller] = true;
+            log("picker: hidden mark: no Grid above the badge image (%s)", Parent(b.icon) ? TypeName(Parent(b.icon)) : "null");
+        }
         return false;
+    }
     const float size = controller ? kBadgeSizeC : kBadgeSize, inset = controller ? 6.0f : 5.0f;
     char xaml[sizeof kHiddenXaml + 64];
     std::snprintf(xaml, sizeof xaml, kHiddenXaml, size, size, inset, inset);
@@ -1496,7 +1507,7 @@ const Badge* FocusedBadge(void* widget)
             auto within = static_cast<const bool*>(ValuePtr(v, Id::NoesisKeyboardFocusWithinDP, 1));
             focused = within && *within;
         }
-        if (focused && ShownOnScreen(b.icon, widget))
+        if (focused && ShownOnScreen(BadgeElement(b), widget))
             return &b;
     }
     return nullptr;
@@ -1566,7 +1577,7 @@ void UpdateHover(uint8_t* manager)
         {
             NsPoint local;
             if (FromScreen(BadgeElement(b), anchor, local) && local.x >= 0 && local.y >= 0 && local.x < kBadgeSize && local.y < kBadgeSize &&
-                ShownOnScreen(b.icon, widget))
+                ShownOnScreen(BadgeElement(b), widget))
             {
                 badge = &b;
                 break;
