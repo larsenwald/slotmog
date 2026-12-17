@@ -1423,6 +1423,8 @@ enum MenuAction {
 };
 bool EmptySlotAction(int id) { return (id >= MA_EmptyChange && id <= MA_EmptyShow) || id == MA_EmptyDye || id == MA_EmptyRemoveDye; }
 bool LookDyed(Look const& l) { return l.guid.find('+') != std::string::npos; }
+// game only dyes armour (DyableArmor) so no dye on weapons
+bool DyeableSlot(int slot) { return slot != 3 && slot != 4 && slot != 5 && slot != 6; }
 struct MenuBuild { void* coll = nullptr; uint64_t item = NullHandle; uint8_t src[0x80]; bool haveSrc = false; };
 thread_local MenuBuild t_menu;
 
@@ -1489,7 +1491,7 @@ void AppendSlotRows(MenuBuild const& mb) {
     memcpy(src, mb.src, sizeof src);
     if (CanChangeAppearance()) AddRowSEH(mb.coll, src, MA_Change, "Change Appearance");
     if (hasLook) AddRowSEH(mb.coll, src, MA_Remove, "Remove Appearance");
-    if (hasLook && CanChangeAppearance()) AddRowSEH(mb.coll, src, MA_Dye, "Dye Appearance");
+    if (hasLook && CanChangeAppearance() && DyeableSlot(at.second)) AddRowSEH(mb.coll, src, MA_Dye, "Dye Appearance");
     if (dyed) AddRowSEH(mb.coll, src, MA_RemoveDye, "Remove Dye");
     if (at.second != 0 && at.second != 16) AddRowSEH(mb.coll, src, hidden ? MA_Show : MA_Hide, hidden ? "Show" : "Hide");
 }
@@ -1571,7 +1573,7 @@ bool FillEmptySlotMenu(int slot, uint64_t character, uint8_t* player, void* popu
     At<void (*)(void*)>(AddressId::ClearTargetActions)(collection);
     if (CanChangeAppearance() && !AddRowSEH(collection, src, MA_EmptyChange, "Change Appearance")) EMPTY_FAIL(10);
     if (hasLook) AddRowSEH(collection, src, MA_EmptyRemove, "Remove Appearance");
-    if (hasLook && CanChangeAppearance()) AddRowSEH(collection, src, MA_EmptyDye, "Dye Appearance");
+    if (hasLook && CanChangeAppearance() && DyeableSlot(slot)) AddRowSEH(collection, src, MA_EmptyDye, "Dye Appearance");
     if (dyed) AddRowSEH(collection, src, MA_EmptyRemoveDye, "Remove Dye");
     // no point hiding nothing. Show always has to be there though, you can end up hidden with no look if you
     // hide an item and then take it off
