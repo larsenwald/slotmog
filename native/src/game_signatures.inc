@@ -132,3 +132,5 @@ SIG(SetContextMenu, Rip, 11, 0x045aa440, 0, "48 8B 97 40 03 00 00 48 8B CB E8 ??
 SIG(NoesisToggleIsCheckedDP, Rip, 14, 0x05f7b2d8, 0, "4C 8B 4D E0 4C 8D 05 ?? ?? ?? ?? 48 8D 15 ?? ?? ?? ?? 48 8B CB E8 ?? ?? ?? ?? 90 48 8B 4D E0 48 85 C9 74 14 83 C8 FF F0 0F C1 41 08 83 F8 01 75 07 48 8B 01 FF 50 20 90 C6 45 28 00")
 SIG(NoesisPointFromScreen, Rip, 10, 0x045fc760, 0, "4C 8D 47 18 48 8D 54 24 20 E8 ?? ?? ?? ?? 4C 8B C0 48 8B 97 A8 00 00 00 48 8D 4C 24 28 E8")
 SIG(NoesisKeyboardFocusWithinDP, Rip, 24, 0x05f7a1f8, 0, "44 89 6C 24 28 48 89 74 24 20 4C 8B 4D C0 4C 8D 05 ?? ?? ?? ?? 48 8D 15 ?? ?? ?? ??")
+SIG(LsWidgetFocusedElementDP, Rip, 39, 0x05f9e258, 0, "48 8D 8D F0 00 00 00 E8 ?? ?? ?? ?? 90 C7 44 24 28 01 00 00 00 4C 89 64 24 20 4C 8B 08 4C 8D 05 ?? ?? ?? ?? 48 8D 15 ?? ?? ?? ??")
+SIG(LsWidgetShowTooltipCommandDP, Rip, 34, 0x06010d48, 0, "4C 89 65 18 48 8D 55 18 48 8D 8D 38 01 00 00 E8 ?? ?? ?? ?? 90 4C 8B 08 4C 8D 05 ?? ?? ?? ?? 48 8D 15 ?? ?? ?? ??")

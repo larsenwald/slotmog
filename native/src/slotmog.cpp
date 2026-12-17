@@ -1810,6 +1810,7 @@ DWORD WINAPI Init(LPVOID) {
 #endif
     return 0;
 }
+
 #ifndef SLOTMOG_RELEASE
 // dev hot reload: write the looks to a file for the next copy. uuid0 uuid1 slot hidden templateId|name
 std::wstring ReloadStatePath() { return g_dir + L"\\reload_state.txt"; }
@@ -1854,6 +1855,8 @@ extern "C" __declspec(dllexport) DWORD WINAPI SlotmogShutdown(LPVOID) {
         Log("per-save: session hook is stuck");
         return 0;
     }
+    if (!picker::Shutdown(2000)) Log("picker: UI cleanup timed out");
+    SaveReloadState();
     net_sync::Shutdown();
     g_quit = true;
     if (g_cmdThread) { WaitForSingleObject(g_cmdThread, 2000); CloseHandle(g_cmdThread); g_cmdThread = nullptr; }

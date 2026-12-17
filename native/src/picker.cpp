@@ -16,6 +16,7 @@
 #include "game_addresses.h"
 #include "MinHook.h"
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -161,6 +162,15 @@ void* ValuePtr(void* object, Id dpId, uint32_t size)
 {
     void* dp = DP(dpId);
     return dp ? getValueRaw(object, dp, size) : nullptr;
+}
+// Property on the sheet widget itself, name checked first. Not retained.
+void* WidgetComponent(void* widget, Id dpId, const char* name)
+{
+    void* dp = game_addresses::Address(dpId) ? DP(dpId) : nullptr;
+    if (!dp || Read<uint32_t>(dp, 0x10) != At<uint32_t (*)(const char*)>(Id::NoesisSymbol)(name))
+        return nullptr;
+    auto v = static_cast<void**>(getValueRaw(widget, dp, 8));
+    return v ? *v : nullptr;
 }
 // We write to the animation layer so bindings and styles keep working underneath.
 // ClearAnimation (vtable 18) takes it off again.
@@ -346,10 +356,12 @@ struct Session
     void* dragCommand = nullptr;
     void* menuCommand = nullptr;
     bool sourceBuilt = false;
-    void* itemsSource = nullptr;  // retained, our own list
-    bool controller = false;      // CharacterPanel_c
-    void* focusCommand = nullptr; // controller: ClearItemNewFlag
-    std::string focused;          // controller: uuid of the focused item
+    void* itemsSource = nullptr;    // retained, our own list
+    bool controller = false;        // CharacterPanel_c
+    void* focusCommand = nullptr;   // controller: ClearItemNewFlag
+    std::string focused;            // controller: uuid of the focused item
+    void* tooltipCommand = nullptr; // controller: ShowTooltipOnUIElementCommand
+    void* selector = nullptr;       // controller: retained "EquipmentSelector"
 };
 Session session;
 
@@ -366,15 +378,16 @@ void ReleaseElements()
     session.collapsed.clear();
     Release(session.header);
     Release(session.list);
-    session.header = session.list = nullptr;
+    Release(session.selector);
+    session.header = session.list = session.selector = nullptr;
 }
 
-void RestoreSEH(void* const* cells, size_t count, void* header)
+void RestoreSEH(void* list, bool ownSource, void* const* cells, size_t count, void* header)
 {
     __try
     {
-        if (session.itemsSource && session.list)
-            ClearAnimated(session.list, ItemsSourceDP);
+        if (ownSource && list)
+            ClearAnimated(list, ItemsSourceDP);
         for (size_t i = 0; i < count; ++i)
             ClearAnimated(cells[i], Id::NoesisVisibilityDP);
         if (header)
@@ -386,13 +399,53 @@ void RestoreSEH(void* const* cells, size_t count, void* header)
     }
 }
 
+// Controller: if we put the real items back while the list fades out the cells rebuild, focus gets lost and the
+// game drops you on the helmet slot. So wait until focus has left the list.
+struct Fade
+{
+    bool active = false;
+    void* list = nullptr; // all retained
+    void* header = nullptr;
+    void* itemsSource = nullptr;
+    std::vector<void*> collapsed;
+    int frames = 0;
+} fade;
+void FlushFade()
+{
+    if (!fade.active)
+        return;
+    RestoreSEH(fade.list, fade.itemsSource != nullptr, fade.collapsed.data(), fade.collapsed.size(), fade.header);
+    for (void* c : fade.collapsed)
+        Release(c);
+    Release(fade.list);
+    Release(fade.header);
+    Release(fade.itemsSource);
+    fade = {};
+}
+
 void End(const char* why)
 {
     if (!session.active)
         return;
     if (!session.hovered.empty() && cb.preview)
         cb.preview(session.chr, session.slot, 0, nullptr);
-    RestoreSEH(session.collapsed.data(), session.collapsed.size(), session.headerSet ? session.header : nullptr);
+    FlushFade();
+    void* header = session.headerSet ? session.header : nullptr;
+    if (session.controller && session.list && session.shown)
+    { // put back after the fade
+        fade.active = true;
+        fade.list = session.list;
+        AddRef(fade.list);
+        fade.header = header;
+        AddRef(fade.header);
+        fade.itemsSource = session.itemsSource;
+        AddRef(fade.itemsSource);
+        fade.collapsed = session.collapsed;
+        for (void* c : fade.collapsed)
+            AddRef(c);
+    }
+    else
+        RestoreSEH(session.list, session.itemsSource != nullptr, session.collapsed.data(), session.collapsed.size(), header);
     ReleaseElements();
     Release(session.itemsSource);
     Release(session.slotVm);
@@ -585,20 +638,29 @@ struct ExecHook
     void* target = nullptr;
     Execute_t original = nullptr;
 };
-ExecHook execHooks[4];
+ExecHook execHooks[8];
 
 #ifndef SLOTMOG_RELEASE
 bool devCmdLog = false;
 #endif
-// true: swallowed; caller holds mx
-bool HandleExecute(void* self, void* param)
+// true = swallowed. can replace the parameter. needs mx
+bool HandleExecute(void* self, void** paramInOut)
 {
+    void* param = *paramInOut;
 #ifndef SLOTMOG_RELEASE
     if (devCmdLog)
         log("picker: cmd %p param %s", self, param ? TypeName(param) : "null");
 #endif
     if (!session.active)
         return false;
+    // Moving focus shows the item tooltip + compare window, which covers our label. Point the command at the panel
+    // instead, it has no tooltip so everything closes.
+    if (session.controller && self == session.tooltipCommand)
+    {
+        if (param && session.selector && param != session.selector && IsWithin(param, session.selector))
+            *paramInOut = session.selector;
+        return false;
+    }
     if (session.controller && self == session.focusCommand)
     { // don't swallow this one
         if (param && IsType(param, "ls.VMItem"))
@@ -639,7 +701,7 @@ bool HandleExecute(void* self, void* param)
     return true;
 }
 // lock by hand here, SEH doesn't run destructors with /EHsc so a lock_guard would stay locked
-bool HandleExecuteSEH(void* self, void* param)
+bool HandleExecuteSEH(void* self, void** param)
 {
     bool swallowed = false;
     mx.lock();
@@ -657,11 +719,12 @@ bool HandleExecuteSEH(void* self, void* param)
 template <int N>
 void ExecuteHook(void* self, void* param)
 {
-    if (HandleExecuteSEH(self, param))
+    if (HandleExecuteSEH(self, &param))
         return;
     execHooks[N].original(self, param);
 }
-const Execute_t execHookFns[4] = {&ExecuteHook<0>, &ExecuteHook<1>, &ExecuteHook<2>, &ExecuteHook<3>};
+const Execute_t execHookFns[8] = {&ExecuteHook<0>, &ExecuteHook<1>, &ExecuteHook<2>, &ExecuteHook<3>,
+                                  &ExecuteHook<4>, &ExecuteHook<5>, &ExecuteHook<6>, &ExecuteHook<7>};
 
 void HookExecute(void* commandInterface)
 {
@@ -671,7 +734,7 @@ void HookExecute(void* commandInterface)
     for (auto& h : execHooks)
         if (h.target == fn)
             return;
-    for (int i = 0; i < 4; ++i)
+    for (int i = 0; i < 8; ++i)
     {
         if (execHooks[i].target)
             continue;
@@ -773,11 +836,15 @@ void StartRequested(uint8_t* manager, const Request& r)
     session.menuCommand = CommandInterface(p.dc, "ContextActionMenuFill");
     session.controller = p.controller;
     if (p.controller)
+    {
         session.focusCommand = CommandInterface(p.dc, "ClearItemNewFlag");
+        session.tooltipCommand = ICommand(WidgetComponent(p.widget, Id::LsWidgetShowTooltipCommandDP, "ShowTooltipOnUIElementCommand"));
+    }
     HookExecute(session.useCommand);
     HookExecute(session.dragCommand);
     HookExecute(session.menuCommand);
     HookExecute(session.focusCommand);
+    HookExecute(session.tooltipCommand);
     log("picker: session for slot %d of %016llx (%s; use %p drag %p menu %p)", r.slot, r.chr,
         p.controller ? "controller" : "mouse", session.useCommand, session.dragCommand, session.menuCommand);
 }
@@ -793,7 +860,9 @@ void FindElements(void* widget)
     if (session.controller)
     {
         // title = first TextBlock (no name), cells = the ItemsControl
-        if (void* selector = FindNamed(widget, "EquipmentSelector"))
+        session.selector = FindNamed(widget, "EquipmentSelector");
+        AddRef(session.selector);
+        if (void* selector = session.selector)
         {
             const uint32_t count = ChildCount(selector);
             for (uint32_t i = 0; i < count && i < 64 && !session.header; ++i)
@@ -1501,12 +1570,20 @@ void UpdateHover(uint8_t* manager)
     }
     if (session.active && session.shown)
     {
-        // mouse only, controller already shows the item tooltip
-        if (!controller && haveCursor && session.hoveredCell && !session.hovered.empty())
+        if (session.hoveredCell && !session.hovered.empty())
         {
             key = session.hoveredCell;
             cellUuid = session.hovered;
-            anchor = cursor;
+            // 120 + 2 each side again (PreloadedCharacterPanel_c)
+            if (controller)
+            {
+                if (!ToScreen(key, {62, 0}, anchor))
+                    key = nullptr;
+            }
+            else if (haveCursor)
+                anchor = cursor;
+            else
+                key = nullptr;
         }
     }
     else if (controller)
@@ -1656,9 +1733,35 @@ void DevVisibilityNow(uint8_t* manager)
 
 #endif
 
+std::atomic<int> shutdownState{0}; // 1 requested, 2 done
+void ReleaseImage(void*& image)
+{
+    if (image && image != reinterpret_cast<void*>(1))
+        Release(image);
+    image = nullptr;
+}
+// UI thread, needs mx
+void ShutdownNow()
+{
+    End("unloading");
+    FlushFade();
+    ClearBadges();
+    DropHover();
+    ReleaseImage(mirrorImage);
+    ReleaseImage(hiddenImage);
+    ReleaseImage(hiddenImageC);
+}
+
 // needs mx
 void UpdateInner(uint8_t* manager)
 {
+    if (shutdownState == 1)
+    {
+        ShutdownNow();
+        shutdownState = 2;
+    }
+    if (shutdownState)
+        return;
 #ifndef SLOTMOG_RELEASE
     if (devVis.pending)
         DevVisibilityNow(manager);
@@ -1670,10 +1773,20 @@ void UpdateInner(uint8_t* manager)
         Request r = request;
         request.pending = false;
         End("another slot");
+        FlushFade();
         StartRequested(manager, r);
     }
     if (session.active)
         Tick(manager);
+    if (fade.active)
+    {
+        bool controller = false;
+        void* widget = CharacterPanelWidget(manager, &controller);
+        // wait for focus to leave. visibility is no good, it says collapsed for a frame at the start
+        void* focused = widget && controller ? WidgetComponent(widget, Id::LsWidgetFocusedElementDP, "FocusedElement") : nullptr;
+        if (!widget || !controller || (focused && !IsWithin(focused, fade.list)) || ++fade.frames > 300)
+            FlushFade();
+    }
     UpdateBadges(manager);
     UpdateHover(manager);
 }
@@ -1799,6 +1912,16 @@ bool Install(const Callbacks& callbacks, Logger logger)
     installed = true;
     log("picker: installed");
     return true;
+}
+
+bool Shutdown(unsigned timeoutMs)
+{
+    if (!installed || verified < 0)
+        return true;
+    shutdownState = 1;
+    for (unsigned waited = 0; shutdownState != 2 && waited < timeoutMs; waited += 10)
+        Sleep(10);
+    return shutdownState == 2;
 }
 
 void Open(uint64_t chr, const char* uuid, int slot)
