@@ -963,6 +963,14 @@ void FindElements(void* widget)
     AddRef(session.list);
 }
 
+struct NsPoint
+{
+    float x, y;
+};
+bool FromScreen(void* visual, NsPoint screen, NsPoint& local);
+bool ToScreen(void* visual, NsPoint local, NsPoint& screen);
+constexpr float kCellC = 124; // 120 + 2 each side
+
 void Tick(uint8_t* manager)
 {
     session.frames++;
@@ -1023,6 +1031,17 @@ void Tick(uint8_t* manager)
     std::vector<void*> cells;
     FindTyped(session.list, session.controller ? "ContentPresenter" : "ListBoxItem", cells);
     session.cellUuids.clear();
+    // Controller: focus starts on a placeholder on top of the first cell until you move. Treat the cell under it
+    // as focused.
+    void* parked = nullptr;
+    NsPoint parkedAt{};
+    if (session.controller)
+    {
+        void* fe = WidgetComponent(p.widget, Id::LsWidgetFocusedElementDP, "FocusedElement");
+        const char* n = fe ? ElementName(fe) : nullptr;
+        if (n && !std::strcmp(n, "WidgetNavigationPrimaryFakeElement") && IsWithin(fe, session.list) && ToScreen(fe, {10, 10}, parkedAt))
+            parked = fe;
+    }
     std::string hovered;
     void* hoveredCell = nullptr;
     for (void* cell : cells)
@@ -1063,7 +1082,13 @@ void Tick(uint8_t* manager)
         session.cellUuids.push_back(uuid);
         if (session.controller)
         {
-            if (uuid == session.focused)
+            // check keyboard focus too, the focus command doesn't fire for the first cell
+            auto within = static_cast<const bool*>(ValuePtr(cell, Id::NoesisKeyboardFocusWithinDP, 1));
+            bool focused = within ? *within : uuid == session.focused;
+            NsPoint local;
+            if (parked && FromScreen(cell, parkedAt, local) && local.x >= 0 && local.y >= 0 && local.x < kCellC && local.y < kCellC)
+                focused = true;
+            if (focused)
             {
                 hovered = uuid;
                 hoveredCell = cell;
@@ -1436,7 +1461,6 @@ constexpr float kHoverBoxW = 2000, kHoverBoxH = 1000; // label sits at the botto
                                                       // SlotmogHoverBelow)
 constexpr float kHoverGap = 6;                        // gap
 constexpr ULONGLONG kHoverDwellMs = 300;
-constexpr float kCellC = 124; // 120 + 2 each side
 
 struct Hover
 {
@@ -1455,10 +1479,6 @@ struct Hover
     unsigned tries = 0;
 } hover;
 
-struct NsPoint
-{
-    float x, y;
-};
 using PointFromScreen_t = NsPoint* (*)(void* visual, NsPoint* out, const NsPoint* in);
 bool FromScreen(void* visual, NsPoint screen, NsPoint& local)
 {
