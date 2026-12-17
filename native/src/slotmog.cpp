@@ -1984,9 +1984,7 @@ bool Start() {   // false = stay off
     if (!net_sync::Install({ &CaptureLooks, &ApplyHostList, &ApplyPeerOp, &EditableBy, &ApplyEditable, &Log }, g_dir))
         Log("net: co-op sync unavailable");
     g_pickerInstalled = picker::Install({ &PickerPreviewCb, &PickerChooseCb, &PickerAllowedCb, &PickerSlotState, &PickerLookName, &PickerItemName }, &Log);
-#ifndef SLOTMOG_RELEASE
-    ui::Install(&Log, g_dir);
-#endif
+    // old imgui panel, not installed anymore
 #if defined(SLOTMOG_NOESIS_PROBE) && !defined(SLOTMOG_RELEASE)
     noesis_probe::Install(&Log);
 #endif

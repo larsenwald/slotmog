@@ -1,4 +1,4 @@
-// imgui panel, hooks Present and WndProc
+// old imgui panel, hooks Present and WndProc
 #include "ui.h"
 
 #ifndef SLOTMOG_RELEASE
