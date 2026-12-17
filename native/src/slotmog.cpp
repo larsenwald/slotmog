@@ -319,63 +319,67 @@ bool DyeOfItemSEH(uint64_t item, empty_slots::Dye& dye) {
 // Array<Result> @0x18; u8 AlchemyCombineType @0x28; Guid DyeColorPresetResource @0x30 }
 // has a preset = dye, first ingredient = dye item
 struct DyeRecipe { uint32_t stats; empty_slots::Dye dye; };
-bool Readable(const void* p, size_t n) {
-    MEMORY_BASIC_INFORMATION mbi;
-    if (!p || !VirtualQuery(p, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) return false;
-    return reinterpret_cast<const uint8_t*>(p) + n <= reinterpret_cast<const uint8_t*>(mbi.BaseAddress) + mbi.RegionSize;
-}
-// -1 if this isn't the manager
+// -1 if this isn't the manager. SEH only, VirtualQuery on every pointer took seconds
 int ReadDyeRecipesSEH(const uint8_t* m, DyeRecipe* out, int max) {
     __try {
-        if (!Readable(m, 0x18)) return -1;
+        if (!m || reinterpret_cast<uintptr_t>(m) < 0x10000 || (reinterpret_cast<uintptr_t>(m) & 7)) return -1;
         auto items = *reinterpret_cast<uint8_t* const* const*>(m + 8);
         const uint32_t capacity = *reinterpret_cast<const uint32_t*>(m + 0x10), size = *reinterpret_cast<const uint32_t*>(m + 0x14);
-        if (size < 16 || size > capacity || size > 200000 || !Readable(items, size * sizeof(void*))) return -1;
-        int found = 0, checked = 0;
+        if (size < 16 || size > capacity || size > 20000 || !items || (reinterpret_cast<uintptr_t>(items) & 7)) return -1;
+        for (uint32_t i = 0; i < 8; ++i) {   // do the first few look like recipes
+            const uint8_t* e = items[i];
+            if (!e || (reinterpret_cast<uintptr_t>(e) & 7)) return -1;
+            const uint32_t count = *reinterpret_cast<const uint32_t*>(e + 0x14);
+            auto ingredients = *reinterpret_cast<const uint8_t* const*>(e + 8);
+            if (count > 16 || !FsString(*reinterpret_cast<const uint32_t*>(e))) return -1;
+            if (count && (!ingredients || !FsString(*reinterpret_cast<const uint32_t*>(ingredients)))) return -1;
+        }
+        int found = 0;
         for (uint32_t i = 0; i < size; ++i) {
             const uint8_t* e = items[i];
-            if (!Readable(e, 0x40)) return -1;
+            if (!e) continue;
             auto ingredients = *reinterpret_cast<const uint8_t* const*>(e + 8);
             const uint32_t count = *reinterpret_cast<const uint32_t*>(e + 0x14);
-            if (count > 16 || (count && !Readable(ingredients, count * 16))) return -1;
-            if (i < 8) {   // just check that the names look like names
-                if (!FsString(*reinterpret_cast<const uint32_t*>(e)) || (count && !FsString(*reinterpret_cast<const uint32_t*>(ingredients)))) return -1;
-                ++checked;
-            }
             const uint64_t lo = *reinterpret_cast<const uint64_t*>(e + 0x30), hi = *reinterpret_cast<const uint64_t*>(e + 0x38);
-            if (!count || !(lo || hi)) continue;
-            if (found < max) out[found] = { *reinterpret_cast<const uint32_t*>(ingredients), { lo, hi } };
-            ++found;
+            if (!count || count > 16 || !ingredients || !(lo || hi)) continue;
+            if (found < max) out[found++] = { *reinterpret_cast<const uint32_t*>(ingredients), { lo, hi } };
         }
-        return checked ? (found < max ? found : max) : -1;
+        return found;
     } __except (EXCEPTION_EXECUTE_HANDLER) { return -1; }
 }
+bool ReadU32SEH(const void* p, uint32_t& v) { __try { v = *static_cast<const uint32_t*>(p); return true; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; } }
+bool ReadPtrSEH(const void* p, const uint8_t*& v) { __try { v = *static_cast<const uint8_t* const*>(p); return true; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; } }
 
 std::unordered_map<uint32_t, empty_slots::Dye> g_gameDyes;   // dye item -> preset
 const uint8_t* g_comboManager = nullptr;
 uint32_t g_comboCount = 0;
 void LoadGameDyes() {   // needs g_mx. cheap if nothing changed
-    auto slot = game_addresses::Address(AddressId::RPGStatsPtr) ? At<uint8_t**>(AddressId::RPGStatsPtr) : nullptr;
-    const uint8_t* stats = slot && Readable(slot, 8) ? *slot : nullptr;
     static bool told = false;
-    if (!stats) { if (!told) { told = true; Log("dyes: no recipes, base game only"); } return; }
-    if (g_comboManager && Readable(g_comboManager + 0x14, 4) && *reinterpret_cast<const uint32_t*>(g_comboManager + 0x14) == g_comboCount)
+    const uint8_t* stats = nullptr;
+    if (!game_addresses::Address(AddressId::RPGStatsPtr) || !ReadPtrSEH(At<uint8_t**>(AddressId::RPGStatsPtr), stats) || !stats) {
+        if (!told) { told = true; Log("dyes: no recipes, base game only"); }
         return;
+    }
+    uint32_t count = 0;
+    if (g_comboManager && ReadU32SEH(g_comboManager + 0x14, count) && count == g_comboCount) return;
     static ULONGLONG lastSearch = 0;   // don't redo a failed search for every single cell
     const ULONGLONG now = GetTickCount64();
-    if (!g_comboManager && lastSearch && now - lastSearch < 5000) return;
+    if (lastSearch && now - lastSearch < 5000) return;
     lastSearch = now;
     static DyeRecipe recipes[4096];
+    LARGE_INTEGER t0, t1, f; QueryPerformanceCounter(&t0);
     for (size_t off = 0x100; off < 0x800; off += 8) {
-        if (!Readable(stats + off, 8)) break;
-        auto m = *reinterpret_cast<const uint8_t* const*>(stats + off);
+        const uint8_t* m = nullptr;
+        if (!ReadPtrSEH(stats + off, m)) break;
         const int n = ReadDyeRecipesSEH(m, recipes, 4096);
         if (n <= 0) continue;
         g_gameDyes.clear();
         for (int i = 0; i < n; ++i) g_gameDyes[recipes[i].stats] = recipes[i].dye;
         g_comboManager = m;
-        g_comboCount = *reinterpret_cast<const uint32_t*>(m + 0x14);
-        Log("dyes: %d (+0x%zx, %u recipes)", n, off, g_comboCount);
+        ReadU32SEH(m + 0x14, g_comboCount);
+        QueryPerformanceCounter(&t1); QueryPerformanceFrequency(&f);
+        Log("dyes: %d (+0x%zx, %u recipes, %.1f ms)", n, off, g_comboCount,
+            1000.0 * (t1.QuadPart - t0.QuadPart) / f.QuadPart);
         return;
     }
     if (!told) { told = true; Log("dyes: can't read the recipes, base game only"); }
