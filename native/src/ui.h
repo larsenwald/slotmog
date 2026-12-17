@@ -17,7 +17,7 @@ struct Model {
     std::vector<Candidate> cands;
 };
 // Preview/Choose: guid = item uuid, item = handle (0 = look it up)
-struct Action { enum Kind { Set, Clear, Hide, Show, Preview, Choose }; uint64_t chr = 0; int slot = -1; Kind kind = Set; std::string guid; std::string name; uint64_t item = 0; };
+struct Action { enum Kind { Set, Clear, Hide, Show, Preview, Choose, RemoveDye }; uint64_t chr = 0; int slot = -1; Kind kind = Set; std::string guid; std::string name; uint64_t item = 0; };
 
 extern std::mutex mx;
 extern std::vector<Action> actions;

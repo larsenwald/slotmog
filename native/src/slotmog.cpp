@@ -290,6 +290,43 @@ struct CarriedItem {
     bool dyed = false;
 };
 uint16_t* g_tidDye = nullptr;   // eoc::item::DyeComponent
+uint16_t* g_tidData = nullptr;  // eoc::DataComponent { i32 Weight; FixedString StatsId; u32 StepsType } size 0xC
+
+// vanilla dyes, stats name -> preset. from tools/gen_dyes.py, no modded ones
+struct DyeEntry { const char* stats; const char* preset; };
+constexpr DyeEntry kDyes[] = {
+#include "dye_table.inc"
+};
+// guid string -> how the game keeps it in memory. same as SE's Guid::Parse
+bool ParseGameGuid(const char* s, empty_slots::Dye& out) {
+    unsigned b[16];
+    if (strlen(s) != 36 || sscanf(s, "%2x%2x%2x%2x-%2x%2x-%2x%2x-%2x%2x-%2x%2x%2x%2x%2x%2x", &b[0], &b[1], &b[2], &b[3], &b[4],
+                                  &b[5], &b[6], &b[7], &b[8], &b[9], &b[10], &b[11], &b[12], &b[13], &b[14], &b[15]) != 16)
+        return false;
+    const uint64_t d1 = b[3] | b[2] << 8 | b[1] << 16 | (uint64_t)b[0] << 24, d2 = b[5] | b[4] << 8, d3 = b[7] | b[6] << 8;
+    const uint64_t d4 = b[9] | b[8] << 8;
+    const uint64_t d5 = b[11] | b[10] << 8 | b[13] << 16 | (uint64_t)b[12] << 24 | (uint64_t)b[15] << 32 | (uint64_t)b[14] << 40;
+    out = { d1 | d2 << 32 | d3 << 48, d4 | d5 << 16 };
+    return true;
+}
+bool DyeOfItem(uint64_t item, empty_slots::Dye& dye);
+bool DyeOfItemSEH(uint64_t item, empty_slots::Dye& dye) {
+    __try { return DyeOfItem(item, dye); } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+// false if it's not a known dye
+bool DyeOfItem(uint64_t item, empty_slots::Dye& dye) {
+    static std::unordered_map<std::string, empty_slots::Dye> table = [] {
+        std::unordered_map<std::string, empty_slots::Dye> t;
+        for (auto& d : kDyes) { empty_slots::Dye v; if (ParseGameGuid(d.preset, v)) t.emplace(d.stats, v); }
+        return t;
+    }();
+    auto data = g_tidData ? static_cast<uint32_t*>(GetComponentByTid(g_world, item, g_tidData, 0xC)) : nullptr;
+    const char* stats = data ? FsString(data[1], nullptr) : nullptr;
+    auto it = stats ? table.find(stats) : table.end();
+    if (it == table.end()) return false;
+    dye = it->second;
+    return true;
+}
 std::unordered_map<uint64_t, std::string> g_names;   // name cache
 
 uint32_t RealTemplateId(uint64_t item);
@@ -901,6 +938,36 @@ void RefreshSlot(uint64_t chr, int slot) {
 // mode of whatever is open
 std::atomic<int> g_pickMode{ picker::ModeLook };
 
+std::string UndyedName(std::string name) {
+    static const std::string suffix = " (dyed)";
+    if (name.size() >= suffix.size() && name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0)
+        name.resize(name.size() - suffix.size());
+    return name;
+}
+// swap the dye, null = none. needs g_mx
+bool RedyedLook(uint64_t chr, int slot, empty_slots::Dye const* dye, Look& out) {
+    Guid g;
+    if (!UuidOf(chr, g)) return false;
+    auto it = g_slots.find({ g, slot });
+    if (it == g_slots.end()) return false;
+    out = {};
+    out.guid = TemplatePart(it->second.guid);
+    if (dye) {
+        char hex[40];
+        snprintf(hex, sizeof hex, "+%016llx%016llx", (unsigned long long)dye->lo, (unsigned long long)dye->hi);
+        out.guid += hex;
+    }
+    out.name = UndyedName(it->second.name) + (dye ? " (dyed)" : "");
+    out.resolved = true;
+    return true;
+}
+// Remove Dye. back to template colours. game thread
+void RemoveSlotDye(uint64_t chr, int slot) {
+    std::lock_guard<std::recursive_mutex> lk(g_mx);
+    Look l;
+    if (RedyedLook(chr, slot, nullptr, l)) SetSlotLook(chr, slot, l.guid, l.name);
+}
+
 // no item = stop. game thread, needs g_mx
 void SetPreview(uint64_t chr, int slot, uint64_t itemHandle, std::string const& itemUuid) {
     if (g_preview.active) {
@@ -912,8 +979,14 @@ void SetPreview(uint64_t chr, int slot, uint64_t itemHandle, std::string const& 
     if (!itemHandle && itemUuid.empty()) return;
     Guid g;
     CarriedItem c;
-    if (!UuidOf(chr, g) || !PickedItemSEH(itemHandle, itemUuid.c_str(), c)) { Log("preview: item %s not found", itemUuid.c_str()); return; }
-    Look l; l.guid = LookIdOf(c); l.name = c.name; l.resolved = true;
+    Look l;
+    if (g_pickMode == picker::ModeDye) {   // current look + hovered dye
+        empty_slots::Dye dye;
+        if (!UuidOf(chr, g) || !DyeOfItem(itemHandle, dye) || !RedyedLook(chr, slot, &dye, l)) { Log("preview: no dye look for %s", itemUuid.c_str()); return; }
+    } else {
+        if (!UuidOf(chr, g) || !PickedItemSEH(itemHandle, itemUuid.c_str(), c)) { Log("preview: item %s not found", itemUuid.c_str()); return; }
+        l.guid = LookIdOf(c); l.name = c.name; l.resolved = true;
+    }
     if (l.guid.empty() || !ResolveLookSEH(l)) { Log("preview: no look for %s", itemUuid.c_str()); return; }
     g_preview.active = true; g_preview.key = { g, slot }; g_preview.look = l;
     RefreshSlot(chr, slot);
@@ -921,6 +994,13 @@ void SetPreview(uint64_t chr, int slot, uint64_t itemHandle, std::string const& 
 
 void ChooseItem(uint64_t chr, int slot, uint64_t itemHandle, std::string const& itemUuid) {
     SetPreview(chr, slot, 0, {});
+    if (g_pickMode == picker::ModeDye) {   // doesn't use up the dye
+        empty_slots::Dye dye;
+        Look l;
+        if (!DyeOfItem(itemHandle, dye) || !RedyedLook(chr, slot, &dye, l)) { Log("choose: no dye look for %s", itemUuid.c_str()); return; }
+        SetSlotLook(chr, slot, l.guid, l.name);
+        return;
+    }
     CarriedItem c;
     if (!PickedItemSEH(itemHandle, itemUuid.c_str(), c)) { Log("choose: item %s not found", itemUuid.c_str()); return; }
     std::string look = LookIdOf(c);
@@ -965,6 +1045,13 @@ bool PickerLookName(uint64_t chr, int slot, char* out, size_t size) {
 
 bool PickerItemName(uint64_t item, const char* uuid, char* out, size_t size) {
     std::lock_guard<std::recursive_mutex> lk(g_mx);
+    if (g_pickMode == picker::ModeDye) {
+        auto dn = item && g_world ? reinterpret_cast<uint32_t*>(GetComponentRaw(g_world, item, TID_DisplayName, 0x20)) : nullptr;
+        std::string name = dn ? Translate(dn[0]) : std::string();
+        if (!size || name.empty()) return false;
+        snprintf(out, size, "%s", name.c_str());
+        return true;
+    }
     CarriedItem c;
     if (!size || !g_world || !PickedItemSEH(item, uuid, c) || c.name.empty()) return false;
     snprintf(out, size, "%s", (c.dyed ? c.name + " (dyed)" : c.name).c_str());
@@ -974,17 +1061,19 @@ bool PickerItemName(uint64_t item, const char* uuid, char* out, size_t size) {
 bool PickerAllowed(uint64_t chr, int slot, uint64_t item, const char* uuid) {
     std::lock_guard<std::recursive_mutex> lk(g_mx);
     if (!g_world) return false;
-    if (g_pickCache.chr != chr || g_pickCache.slot != slot) {
+    const int mode = g_pickMode;
+    if (g_pickCache.chr != chr || g_pickCache.slot != slot || g_pickCache.mode != mode) {
         g_pickCache = {};
-        g_pickCache.chr = chr; g_pickCache.slot = slot; g_pickCache.worn = SlotWorn(chr, slot);
+        g_pickCache.chr = chr; g_pickCache.slot = slot; g_pickCache.mode = mode; g_pickCache.worn = SlotWorn(chr, slot);
     }
     char key[64];
     snprintf(key, sizeof key, "%016llx", (unsigned long long)item);
     std::string k = item ? std::string(key) : std::string(uuid ? uuid : "");
     if (auto it = g_pickCache.items.find(k); it != g_pickCache.items.end()) return it->second;
     CarriedItem c;
-    bool ok = PickedItemSEH(item, uuid, c) && !LookIdOf(c).empty() &&
-        ui::Fits(slot, { c.slot, {}, c.name, c.weapon, c.weaponFlags }, g_pickCache.worn);
+    empty_slots::Dye dye;
+    bool ok = mode == picker::ModeDye ? item && DyeOfItemSEH(item, dye) :
+        PickedItemSEH(item, uuid, c) && !LookIdOf(c).empty() && ui::Fits(slot, { c.slot, {}, c.name, c.weapon, c.weaponFlags }, g_pickCache.worn);
     g_pickCache.items[k] = ok;
     return ok;
 }
@@ -1256,8 +1345,12 @@ void RefreshPaperdoll(uint64_t chr, void* world, std::vector<uint8_t> const& slo
 constexpr int kMenuBase = 1000;
 enum MenuAction {
     MA_Change = kMenuBase, MA_Remove, MA_Hide, MA_Show,
-    MA_EmptyChange, MA_EmptyRemove, MA_EmptyHide, MA_EmptyShow
+    MA_EmptyChange, MA_EmptyRemove, MA_EmptyHide, MA_EmptyShow,
+    MA_Dye, MA_RemoveDye, MA_EmptyDye, MA_EmptyRemoveDye,
+    MA_Last = MA_EmptyRemoveDye
 };
+bool EmptySlotAction(int id) { return (id >= MA_EmptyChange && id <= MA_EmptyShow) || id == MA_EmptyDye || id == MA_EmptyRemoveDye; }
+bool LookDyed(Look const& l) { return l.guid.find('+') != std::string::npos; }
 struct MenuBuild { void* coll = nullptr; uint64_t item = NullHandle; uint8_t src[0x80]; bool haveSrc = false; };
 thread_local MenuBuild t_menu;
 
@@ -1306,19 +1399,26 @@ bool CanChangeAppearance() {
 }
 
 void AppendSlotRows(MenuBuild const& mb) {
-    SlotKey at; bool hasLook = false, hidden = false;
+    SlotKey at; bool hasLook = false, hidden = false, dyed = false;
     {
         std::lock_guard<std::recursive_mutex> lk(g_mx);
         at = EquippedAt(mb.item);
         if (at.second < 0 || !IsPanelSlot(at.second) || !MayEdit(at.first)) return;
         Guid g;
-        if (UuidOf(at.first, g)) { hasLook = g_slots.count({ g, at.second }) > 0; hidden = g_hidden.count({ g, at.second }) > 0; }
+        if (UuidOf(at.first, g)) {
+            auto look = g_slots.find({ g, at.second });
+            hasLook = look != g_slots.end();
+            dyed = hasLook && LookDyed(look->second);
+            hidden = g_hidden.count({ g, at.second }) > 0;
+        }
         g_menuTarget = { at.first, at.second };
     }
     uint8_t src[0x80];
     memcpy(src, mb.src, sizeof src);
     if (CanChangeAppearance()) AddRowSEH(mb.coll, src, MA_Change, "Change Appearance");
     if (hasLook) AddRowSEH(mb.coll, src, MA_Remove, "Remove Appearance");
+    if (hasLook && CanChangeAppearance()) AddRowSEH(mb.coll, src, MA_Dye, "Dye Appearance");
+    if (dyed) AddRowSEH(mb.coll, src, MA_RemoveDye, "Remove Dye");
     if (at.second != 0 && at.second != 16) AddRowSEH(mb.coll, src, hidden ? MA_Show : MA_Hide, hidden ? "Show" : "Hide");
 }
 
@@ -1370,13 +1470,15 @@ bool OpenEmptySlotMenuImpl(uint8_t* behavior, void* sender, uint8_t* args) {
 
 // rows for an empty slot, player VM +0x310
 bool FillEmptySlotMenu(int slot, uint64_t character, uint8_t* player, void* popup) {
-    bool hasLook, hidden;
+    bool hasLook, hidden, dyed;
     {
         std::lock_guard<std::recursive_mutex> lk(g_mx);
         Guid guid;
         if (!UuidOf(character, guid)) EMPTY_FAIL(6);
         if (!MayEdit(character)) EMPTY_FAIL(11);
-        hasLook = g_slots.count({ guid, slot }) != 0;
+        auto look = g_slots.find({ guid, slot });
+        hasLook = look != g_slots.end();
+        dyed = hasLook && LookDyed(look->second);
         hidden = g_hidden.count({ guid, slot }) != 0;
     }
     const bool canToggle = (hasLook || hidden) && slot != 0 && slot != 16;
@@ -1397,6 +1499,8 @@ bool FillEmptySlotMenu(int slot, uint64_t character, uint8_t* player, void* popu
     At<void (*)(void*)>(AddressId::ClearTargetActions)(collection);
     if (CanChangeAppearance() && !AddRowSEH(collection, src, MA_EmptyChange, "Change Appearance")) EMPTY_FAIL(10);
     if (hasLook) AddRowSEH(collection, src, MA_EmptyRemove, "Remove Appearance");
+    if (hasLook && CanChangeAppearance()) AddRowSEH(collection, src, MA_EmptyDye, "Dye Appearance");
+    if (dyed) AddRowSEH(collection, src, MA_EmptyRemoveDye, "Remove Dye");
     // no point hiding nothing. Show always has to be there though, you can end up hidden with no look if you
     // hide an item and then take it off
     if (canToggle)
@@ -1469,7 +1573,7 @@ void* __fastcall hk_ActionSelected(void* self, void* out, uint64_t* evt) {
             void* type = (*reinterpret_cast<TypeOf_t*>(*reinterpret_cast<uint8_t**>(evt) + 0x10))(evt);
             if (type == At<void*(__fastcall*)(int)>(RVA_ActionSelectedEventType)(0)) {
                 int id = reinterpret_cast<int*>(evt + 2)[0];
-                if (id >= MA_Change && id <= MA_EmptyShow) idp = reinterpret_cast<int*>(evt + 2);
+                if (id >= MA_Change && id <= MA_Last) idp = reinterpret_cast<int*>(evt + 2);
             }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) { idp = nullptr; }
@@ -1485,10 +1589,11 @@ void* __fastcall hk_ActionSelected(void* self, void* out, uint64_t* evt) {
 const int kPanelSlots[] = { 0, 2, 1, 10, 9, 17, 18, 3, 4, 5, 6 };
 bool IsPanelSlot(int slot) { for (int s : kPanelSlots) if (s == slot) return true; return false; }
 
-void RequestPicker(MenuTarget target) {
+void RequestPicker(MenuTarget target, int mode = picker::ModeLook) {
     if (g_pickerInstalled && picker::Usable()) {
         char uuid[37];
-        if (PickerCharacterUuid(target.chr, uuid)) picker::Open(target.chr, uuid, target.slot);
+        g_pickMode = mode;
+        if (PickerCharacterUuid(target.chr, uuid)) picker::Open(target.chr, uuid, target.slot, mode);
         else Log("picker: no UUID for character %016llx", target.chr);
         return;
     }
@@ -1503,12 +1608,16 @@ void OnMenuAction(int id) {
     MenuTarget t;
     {
         std::lock_guard<std::recursive_mutex> lk(g_mx);
-        t = id >= MA_EmptyChange ? g_emptyMenuTarget : g_menuTarget;
+        t = EmptySlotAction(id) ? g_emptyMenuTarget : g_menuTarget;
     }
     if (t.slot < 0) return;
     Log("menu: action %d on slot %d of %016llx", id, t.slot, t.chr);
     if (id == MA_EmptyChange || id == MA_Change) {
         RequestPicker(t);
+        return;
+    }
+    if (id == MA_EmptyDye || id == MA_Dye) {
+        if (g_pickerInstalled && picker::Usable()) RequestPicker(t, picker::ModeDye);
         return;
     }
     std::lock_guard<std::mutex> lk(ui::mx);
@@ -1519,6 +1628,8 @@ void OnMenuAction(int id) {
     case MA_Hide: ui::actions.push_back({ t.chr, t.slot, ui::Action::Hide }); break;
     case MA_EmptyShow:
     case MA_Show: ui::actions.push_back({ t.chr, t.slot, ui::Action::Show }); break;
+    case MA_EmptyRemoveDye:
+    case MA_RemoveDye: ui::actions.push_back({ t.chr, t.slot, ui::Action::RemoveDye }); break;
     }
 }
 
@@ -1596,6 +1707,7 @@ void UpdatePanel() {
             case ui::Action::Set: SetSlotLook(a.chr, a.slot, a.guid, a.name); break;
             case ui::Action::Hide: SetSlotHidden(a.chr, a.slot, true); break;
             case ui::Action::Show: SetSlotHidden(a.chr, a.slot, false); break;
+            case ui::Action::RemoveDye: RemoveSlotDye(a.chr, a.slot); break;
             case ui::Action::Preview: SetPreview(a.chr, a.slot, a.item, a.guid); break;
             case ui::Action::Choose: ChooseItem(a.chr, a.slot, a.item, a.guid); g_pickCache = {}; break;
             }
@@ -1683,6 +1795,10 @@ void __fastcall hk_ReloadProc(uint8_t* system, void** worldRef) {
                 for (auto& k : live) { SyncSlotNowSEH(k.first, k.second); g_reload.insert(k.first); g_pdSlots[k.first].push_back((uint8_t)k.second); }
             }
             else if (c.op == "reload") g_reload.insert(c.h);
+            else if (c.op == "looks") {
+                for (auto& [k, l] : g_slots) Log("look %016llx%016llx slot %d: %s (%s)", k.first.first, k.first.second, k.second, l.guid.c_str(), l.name.c_str());
+                Guid g; if (c.h && UuidOf(c.h, g)) Log("looks: %016llx is %016llx%016llx", c.h, g.first, g.second);
+            }
             else if (c.op == "comps") CompsSEH(c.h);
             else if (c.op == "inv") InvDump(c.h);
             else if (c.op == "picker") {
@@ -1761,6 +1877,8 @@ bool Start() {   // false = stay off
     if (g_tidReservedFor) Log("party ownership: found (%p)", (void*)((uintptr_t)g_tidReservedFor - g_base));
     else Log("party ownership: not found!! anyone can edit anyone");
     g_tidDye = reinterpret_cast<uint16_t*>(game_addresses::ComponentTypeId("eoc::item::DyeComponent", &Log));
+    g_tidData = reinterpret_cast<uint16_t*>(game_addresses::ComponentTypeId("eoc::DataComponent", &Log));
+    Log("dye items: %s", g_tidData ? "found" : "not found");
     Log("dyes: %s", g_tidDye ? "found" : "not found");
     WaitForGameStartup();
     if (MH_Initialize() != MH_OK) { Log("MH_Initialize failed"); return false; }
