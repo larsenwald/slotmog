@@ -597,15 +597,45 @@ void BuildSourceList(Panel& p)
     session.sourceBuilt = true;
     std::vector<void*> slots; // retained
     std::set<std::string> seen;
-    Component party, uiData, chests;
+    Component party;
     ReadComponent(p.player.ptr, "PartyInventory", party);
     AddSlots(party.ptr, slots, seen);
     AddInventories(p.character.ptr, slots, seen);
+    // everyone's packs including people sitting in camp. it's only a template so nothing gets moved
+    const size_t own = slots.size();
+    size_t people[2] = {}, found[2] = {};
+    Component data;
+    ReadComponent(p.dc, "Data", data);
+    for (int g = 0; g < 2; ++g)
+    {
+        const char* group = g ? "CampNonPartyCharacters" : "PartyCharacters";
+        Component chars;
+        ReadComponent(data.ptr, group, chars);
+        if (!chars.ptr && g)
+            ReadComponent(p.player.ptr, group, chars);
+        if (!chars.ptr)
+            log("picker: no %s list", group);
+        const size_t before = slots.size();
+        for (int i = 0, n = ListSize(chars.ptr); i < n; ++i)
+        {
+            void* c = ListItem(chars.ptr, i);
+            if (c && IsType(c, "ls.Character"))
+            {
+                AddInventories(c, slots, seen);
+                ++people[g];
+            }
+            Release(c);
+        }
+        found[g] = slots.size() - before;
+    }
     const size_t carried = slots.size();
+    // host sees every chest, joining players only get their own (game never sends them the rest)
+    Component uiData, chests;
     ReadComponent(p.player.ptr, "UIData", uiData);
     if (uiData.ptr)
         ReadComponent(uiData.ptr, "CampChests", chests);
-    for (int i = 0, n = ListSize(chests.ptr); i < n; ++i)
+    const int chestCount = ListSize(chests.ptr);
+    for (int i = 0; i < chestCount; ++i)
     {
         void* chest = ListItem(chests.ptr, i);
         AddInventories(chest, slots, seen);
@@ -627,7 +657,10 @@ void BuildSourceList(Panel& p)
     }
     SetAnimated(session.list, ItemsSourceDP, &list); // passed by address of the pointer
     session.itemsSource = list;
-    log("picker: %zu looks (%zu carried, %zu in camp chests)", slots.size(), carried, slots.size() - carried);
+    log("picker: %zu looks (%zu carried: %zu in the party view, %zu more from %zu party and %zu from %zu camp characters; "
+        "%zu in %d camp chests)",
+        slots.size(), carried, own, found[0], people[0], found[1], people[1], slots.size() - carried,
+        chestCount);
 }
 
 void* CommandInterface(void* dc, const char* name)
