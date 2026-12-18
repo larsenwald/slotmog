@@ -1342,6 +1342,20 @@ uint64_t OwnershipFingerprint() {
     return h;
 }
 
+// for the log
+void LogOwners() {
+    std::string line;
+    std::set<uint64_t> done;
+    for (auto& [k, item] : g_seen) {
+        if (!done.insert(k.first).second) continue;
+        char part[64];
+        std::snprintf(part, sizeof part, " %llx=%d", (unsigned long long)(k.first & 0xFFFFFFFFull), ReservedUserSEH(k.first));
+        line += part;
+        if (line.size() > 400) { line += " ..."; break; }
+    }
+    Log("owners (%s):%s", net_sync::IsRemoteClient() ? "peer" : "host", line.empty() ? " none seen" : line.c_str());
+}
+
 // refresh whatever's different between the two lists
 void RefreshChanged(std::map<LookKey, Look> const& oldSlots, std::set<LookKey> const& oldHidden) {
     std::set<LookKey> changed;
@@ -2027,10 +2041,14 @@ void __fastcall hk_ReloadProc(uint8_t* system, void** worldRef) {
         bool wc = std::exchange(g_netWorldChanged, false);
         static unsigned ownerFrame = 0;
         static uint64_t ownerPrint = 0;
-        if (++ownerFrame % 30 == 0 && !net_sync::IsRemoteClient()) {   // companion switched player, send it again
+        if (++ownerFrame % 30 == 0) {   // resend when the party gets reassigned
             std::lock_guard<std::recursive_mutex> lk(g_mx);
             const uint64_t print = OwnershipFingerprint();
-            if (print != ownerPrint) { ownerPrint = print; g_rev++; }
+            if (print != ownerPrint) {
+                ownerPrint = print;
+                if (!net_sync::IsRemoteClient()) g_rev++;
+                LogOwners();
+            }
         }
         net_sync::Tick(g_rev, wc);
         static unsigned frame = 0;
