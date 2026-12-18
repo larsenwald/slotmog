@@ -13,10 +13,12 @@ constexpr uint32_t NoString = 0xFFFFFFFF;
 struct Type {
     bool known = false, shield = false;
     bool alwaysTwoHanded = false;                          // 1H family is really a 2H one
+    bool loneOffStance = false;                            // has an off-hand-only stance
     bool shieldStance = false;                             // shields, modded too. never in the main hand
     uint32_t mainStowed = NoString, mainDrawn = NoString;  // BoneMain...
     uint32_t offStowed = NoString, offDrawn = NoString;    // BoneOffHand...
     uint32_t oneStowed = NoString, oneDrawn = NoString;    // BoneVersatile...: held in one hand
+    uint32_t family1H = NoString, family2H = NoString;     // WeaponType_OneHanded / _TwoHanded
 };
 
 enum class Kind : uint8_t { None, Item, Look };   // Look = empty slot with a look
@@ -35,6 +37,7 @@ enum class View : uint8_t { World, Sheet };
 
 struct Args {                  // args for the socket selector
     bool drawn = false, offHand = false, oneHanded = false, alternative = false;
+    bool operator==(Args const&) const = default;
 };
 struct Hand {
     bool shown = false;
@@ -43,9 +46,11 @@ struct Hand {
 };
 struct Bones {
     uint32_t leftStowed, rightStowed, leftHand, rightHand;   // Dummy_Sheath_Upper_L/_R, Dummy_L_Hand/_R_Hand
+    uint32_t loneOffFamily;                                  // Small1H, off hand only
 };
 struct Pose {
     Hand main, off;
+    uint32_t mainFamily = NoString, offFamily = NoString;   // NoString = empty hand
 };
 
 inline bool Holds2H(Piece const& p) {
@@ -59,6 +64,18 @@ inline uint32_t SelectBone(Type const& t, Args const& a) {
     if (a.offHand) return a.drawn ? t.offDrawn : t.offStowed;
     if (a.oneHanded) return a.drawn ? t.oneDrawn : t.oneStowed;
     return a.drawn ? t.mainDrawn : t.mainStowed;
+}
+
+// what the game passes for real weapons (0x14199b710 world, 0x141fa9490 sheet)
+// shownOther: does it see the other hand's item. world leaves out put away shields
+inline Args GameArgs(View view, Piece const& self, Piece const& other, bool isOff, bool raging) {
+    const bool otherThere = other.kind == Kind::Item && !(view == View::World && other.type.shield && !other.drawn);
+    Args a;
+    a.drawn = self.drawn;
+    a.offHand = isOff && (view == View::World || otherThere);
+    a.oneHanded = otherThere && (self.properties & VersatileProperty);
+    a.alternative = raging && (self.properties & MeleeProperty) && Grips(self);
+    return a;
 }
 
 inline uint32_t BoneOf(Type const& t, Hand const& h) { return h.bone != NoString ? h.bone : SelectBone(t, h.args); }
@@ -101,6 +118,24 @@ inline Pose Decide(View view, Piece main, Piece off, bool raging, Bones const& b
     pose.off.args = args(off, true, offTaken);
     if (looks && main.drawn && off.drawn && pose.main.shown && pose.off.shown && Holds2H(main)) pose.main.args.oneHanded = true;
 
+    // stance (0x141195530)
+    const bool mainHeld = main.kind == Kind::Item || (pose.main.shown && main.drawn);
+    const bool offHeld = off.kind == Kind::Item || (pose.off.shown && off.drawn);
+    // there's no 2H + off hand stance, use the real weapon's
+    auto family = [](Piece const& self, bool otherHeld) {
+        if (!otherHeld) return Grips(self) ? self.type.family2H : self.type.family1H;
+        const bool own = self.type.alwaysTwoHanded && self.kind == Kind::Item && !self.realType.alwaysTwoHanded && self.realType.family1H != NoString;
+        return own ? self.realType.family1H : self.type.family1H;
+    };
+    if (mainHeld) pose.mainFamily = family(main, offHeld);
+    if (offHeld) pose.offFamily = family(off, mainHeld);
+    // only a few families have an off-hand-only stance. looks were moved to the main hand above. real items without
+    // one get held like a normal single weapon
+    if (offHeld && !mainHeld) {
+        if (off.kind == Kind::Look && !off.type.shieldStance) { pose.mainFamily = pose.offFamily; pose.offFamily = NoString; }
+        else if (off.worn && off.type.loneOffStance) pose.offFamily = off.type.family1H;
+        else if (off.worn) pose.offFamily = bones.loneOffFamily;
+    }
     return pose;
 }
 

@@ -1,10 +1,12 @@
 #define _CRT_SECURE_NO_WARNINGS
-// runs every weapon pair through weapon_pose.h
-// pose_check pose_types.txt
+// runs every weapon pair through weapon_pose.h and checks it against the game's rules
+// usage: pose_check pose_types.txt pose_stances.txt
+// (or a fresh dump, dev command "etypes")
 // tries all combinations of view, rage, drawn, main and off
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 #include "../src/weapon_pose.h"
@@ -21,21 +23,34 @@ uint32_t Id(std::string const& s) {
 const char* Name(uint32_t id) { return id == NoString ? "none" : names[id].c_str(); }
 struct Weapon { std::string name; Type type; uint32_t props; bool ranged; };
 
+// from WeaponAnimationSetData.lsx, "-" = empty hand
+std::set<std::pair<uint32_t, uint32_t>> stances;
+bool StanceExists(uint32_t main, uint32_t off) { return stances.count({ main, off }) != 0; }
+
+// not using the ones from weapon_pose.h, if those are wrong this wouldn't notice
+bool TwoHander(Piece const& p) { return p.kind != Kind::None && (p.type.alwaysTwoHanded || (p.properties & 0x400)); }
+bool TwoHandGrip(Piece const& p) { return (p.properties & 0xc00) != 0; }
+
 int main(int argc, char** argv) {
     FILE* f = argc > 1 ? fopen(argv[1], "r") : nullptr;
-    if (!f) return puts("no types file"), 2;
+    FILE* g = argc > 2 ? fopen(argv[2], "r") : nullptr;
+    if (!f || !g) return puts("usage: pose_check pose_types.txt pose_stances.txt"), 2;
     std::vector<Weapon> weapons;
     std::vector<Type> shields;
     char line[512];
+    for (char a[64], b[64]; fgets(line, sizeof line, g);)
+        if (sscanf(line, "stance %63s %63s", a, b) == 2) stances.insert({ Id(a), Id(b) });
+    fclose(g);
     while (fgets(line, sizeof line, f)) {
         char guid[64], s[8][64];
         if (sscanf(line, "etype %63s %63s %63s %63s %63s %63s %63s %63s %63s", guid, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]) != 9) continue;
         Type t;
         t.known = true;
-        t.mainStowed = Id(s[2]); t.mainDrawn = Id(s[3]);
+        t.family1H = Id(s[0]); t.family2H = Id(s[1]); t.mainStowed = Id(s[2]); t.mainDrawn = Id(s[3]);
         t.offStowed = Id(s[4]); t.offDrawn = Id(s[5]); t.oneStowed = Id(s[6]); t.oneDrawn = Id(s[7]);
         const std::string one = s[0];
         t.alwaysTwoHanded = one.size() > 2 && one.substr(one.size() - 2) == "2H";
+        t.loneOffStance = StanceExists(NoString, t.family1H);
         t.shieldStance = one == "Shield1H";
         t.shield = !strcmp(guid, "fac6dd3a-6ceb-40fc-91e8-6f39c33cd98a");
         static const char* const skip[] = { "NONE", "Unarmed1H", "Drum1H", "Flute1H", "Lute1H", "Lyre1H", "Violin1H", "Sling1H" };
@@ -48,7 +63,7 @@ int main(int argc, char** argv) {
             weapons.push_back({ std::string(guid).substr(0, 8) + (p == 0 ? "" : p == TwoHandedProperty ? "/2H" : "/V"), t, p | (ranged ? 0 : MeleeProperty), ranged });
     }
     fclose(f);
-    const Bones bones{ Id("Dummy_Sheath_Upper_L"), Id("Dummy_Sheath_Upper_R"), Id("Dummy_L_Hand"), Id("Dummy_R_Hand") };
+    const Bones bones{ Id("Dummy_Sheath_Upper_L"), Id("Dummy_Sheath_Upper_R"), Id("Dummy_L_Hand"), Id("Dummy_R_Hand"), Id("Small1H") };
     printf("%zu weapon kinds (types x properties), %zu shield types\n", weapons.size(), shields.size());
 
     unsigned long long states = 0, vanilla = 0, withLooks = 0;
@@ -92,12 +107,24 @@ int main(int argc, char** argv) {
                     auto& e = failures[what];
                     if (!e.first++) {
                         char b[512];
-                        snprintf(b, sizeof b, "%s main %s off %s%s%s: main %s off %s", v ? "sheet" : "world", m.name.c_str(), o.name.c_str(),
-                                 draw == 0 ? " stowed" : draw == 1 ? " drawn" : draw == 2 ? " main drawn" : " off drawn", rage ? " raging" : "", Name(BoneOf(main.type, pose.main)), Name(BoneOf(off.type, pose.off)));
+                        snprintf(b, sizeof b, "%s main %s off %s%s%s: main %s off %s stance %s + %s", v ? "sheet" : "world", m.name.c_str(), o.name.c_str(),
+                                 draw == 0 ? " stowed" : draw == 1 ? " drawn" : draw == 2 ? " main drawn" : " off drawn", rage ? " raging" : "", Name(BoneOf(main.type, pose.main)), Name(BoneOf(off.type, pose.off)),
+                                 Name(pose.mainFamily), Name(pose.offFamily));
                         e.second = b;
                     }
                 };
-                if (!looks) { ++vanilla; continue; }
+                if (!looks) {   // no looks = same as game
+                    ++vanilla;
+                    if (main.kind != Kind::None && !(pose.main.args == GameArgs(view, main, off, false, rage != 0))) fail("not the game's answer (main)");
+                    if (off.kind != Kind::None && !(pose.off.args == GameArgs(view, off, main, true, rage != 0))) fail("not the game's answer (off)");
+                    if (pose.main.bone != NoString || pose.off.bone != NoString) fail("moved a weapon without a look");
+                    uint32_t fm = NoString, fo = NoString;
+                    const bool a = main.kind == Kind::Item, b = off.kind == Kind::Item;
+                    if (a) fm = !b && TwoHandGrip(main) ? main.type.family2H : main.type.family1H;
+                    if (b) fo = !a && TwoHandGrip(off) ? off.type.family2H : off.type.family1H;
+                    if (fm != pose.mainFamily || fo != pose.offFamily) fail("not the game's stance");
+                    continue;
+                }
                 ++withLooks;
                 const uint32_t mb = BoneOf(main.type, pose.main), ob = BoneOf(off.type, pose.off);
                 const bool ms = pose.main.shown, os = pose.off.shown;
@@ -110,6 +137,16 @@ int main(int argc, char** argv) {
                 // no 2H grip with an off hand weapon
                 const bool mh = ms && pose.main.args.drawn, oh = os && pose.off.args.drawn;
                 if (mh && oh && !body && mb == bones.leftHand) fail("main weapon in the left hand beside an off-hand one");
+                // stance exists, not 2H next to an off hand
+                const bool mainStance = pose.mainFamily != NoString, offStance = pose.offFamily != NoString;
+                if ((mainStance || offStance) && !StanceExists(pose.mainFamily, pose.offFamily) && !(!mainStance && off.kind == Kind::Item && !off.worn))
+                    fail("no such stance");   // (or the real item's)
+                // empty slot looks are never held in the world and don't affect the stance
+                if (view == View::World && ((main.kind == Kind::Look && (pose.main.args.drawn || mainStance)) ||
+                                            (off.kind == Kind::Look && (pose.off.args.drawn || offStance)))) fail("worn look wielded in the world");
+                // real weapons always show
+                if (main.kind == Kind::Item && (!(ms || main.type.shield) || pose.main.args.drawn != main.drawn)) fail("real main weapon lost");
+                if (off.kind == Kind::Item && (!(os || off.type.shield) || pose.off.args.drawn != off.drawn)) fail("real off weapon lost");
             }
         }
     }
