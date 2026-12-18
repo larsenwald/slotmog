@@ -1135,21 +1135,40 @@ void* BadgeElement(const Badge& b)
 }
 std::vector<Badge> badges;   // retained
 void* mirrorImage = nullptr; // retained, "MarkerSpecialItemMagicMirror"
-// Hidden = Sleep spell icon in gold. Icon is the opacity mask on a gradient square. No DrawingImage in this Noesis so it
-// can't just be a Source. %g size, %g top and right margin
-constexpr char kHiddenXaml[] = R"xaml(<Rectangle xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+// Hidden = Sleep spell icon in gold. Icon is the opacity mask on a gradient square, with black copies 1.5 units
+// each way behind it as an outline. No DrawingImage in this Noesis so it can't just be a Source.
+// %g size, %g top and right margin
+constexpr char kHiddenXaml[] = R"xaml(<Grid xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
   Width="%g" Height="%g" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,%g,%g,0" IsHitTestVisible="False">
-  <Rectangle.Fill>
-    <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
-      <GradientStop Color="#FFF6E2AE" Offset="0"/>
-      <GradientStop Color="#FFD9B064" Offset="0.55"/>
-      <GradientStop Color="#FFB07F38" Offset="1"/>
-    </LinearGradientBrush>
-  </Rectangle.Fill>
-  <Rectangle.OpacityMask>
-    <ImageBrush Stretch="Uniform" ImageSource="pack://application:,,,/Core;component/Assets/ControllerUIIcons/skills_png/Spell_Enchantment_Sleep.png"/>
-  </Rectangle.OpacityMask>
-</Rectangle>)xaml";
+  <Rectangle Fill="#E0000000"><Rectangle.RenderTransform><TranslateTransform X="-1.5" Y="0"/></Rectangle.RenderTransform>
+    <Rectangle.OpacityMask><ImageBrush Stretch="Uniform" ImageSource="pack://application:,,,/Core;component/Assets/ControllerUIIcons/skills_png/Spell_Enchantment_Sleep.png"/></Rectangle.OpacityMask></Rectangle>
+  <Rectangle Fill="#E0000000"><Rectangle.RenderTransform><TranslateTransform X="1.5" Y="0"/></Rectangle.RenderTransform>
+    <Rectangle.OpacityMask><ImageBrush Stretch="Uniform" ImageSource="pack://application:,,,/Core;component/Assets/ControllerUIIcons/skills_png/Spell_Enchantment_Sleep.png"/></Rectangle.OpacityMask></Rectangle>
+  <Rectangle Fill="#E0000000"><Rectangle.RenderTransform><TranslateTransform X="0" Y="-1.5"/></Rectangle.RenderTransform>
+    <Rectangle.OpacityMask><ImageBrush Stretch="Uniform" ImageSource="pack://application:,,,/Core;component/Assets/ControllerUIIcons/skills_png/Spell_Enchantment_Sleep.png"/></Rectangle.OpacityMask></Rectangle>
+  <Rectangle Fill="#E0000000"><Rectangle.RenderTransform><TranslateTransform X="0" Y="1.5"/></Rectangle.RenderTransform>
+    <Rectangle.OpacityMask><ImageBrush Stretch="Uniform" ImageSource="pack://application:,,,/Core;component/Assets/ControllerUIIcons/skills_png/Spell_Enchantment_Sleep.png"/></Rectangle.OpacityMask></Rectangle>
+  <Rectangle Fill="#E0000000"><Rectangle.RenderTransform><TranslateTransform X="-1.5" Y="-1.5"/></Rectangle.RenderTransform>
+    <Rectangle.OpacityMask><ImageBrush Stretch="Uniform" ImageSource="pack://application:,,,/Core;component/Assets/ControllerUIIcons/skills_png/Spell_Enchantment_Sleep.png"/></Rectangle.OpacityMask></Rectangle>
+  <Rectangle Fill="#E0000000"><Rectangle.RenderTransform><TranslateTransform X="1.5" Y="-1.5"/></Rectangle.RenderTransform>
+    <Rectangle.OpacityMask><ImageBrush Stretch="Uniform" ImageSource="pack://application:,,,/Core;component/Assets/ControllerUIIcons/skills_png/Spell_Enchantment_Sleep.png"/></Rectangle.OpacityMask></Rectangle>
+  <Rectangle Fill="#E0000000"><Rectangle.RenderTransform><TranslateTransform X="-1.5" Y="1.5"/></Rectangle.RenderTransform>
+    <Rectangle.OpacityMask><ImageBrush Stretch="Uniform" ImageSource="pack://application:,,,/Core;component/Assets/ControllerUIIcons/skills_png/Spell_Enchantment_Sleep.png"/></Rectangle.OpacityMask></Rectangle>
+  <Rectangle Fill="#E0000000"><Rectangle.RenderTransform><TranslateTransform X="1.5" Y="1.5"/></Rectangle.RenderTransform>
+    <Rectangle.OpacityMask><ImageBrush Stretch="Uniform" ImageSource="pack://application:,,,/Core;component/Assets/ControllerUIIcons/skills_png/Spell_Enchantment_Sleep.png"/></Rectangle.OpacityMask></Rectangle>
+  <Rectangle>
+    <Rectangle.Fill>
+      <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+        <GradientStop Color="#FFF6E2AE" Offset="0"/>
+        <GradientStop Color="#FFD9B064" Offset="0.55"/>
+        <GradientStop Color="#FFB07F38" Offset="1"/>
+      </LinearGradientBrush>
+    </Rectangle.Fill>
+    <Rectangle.OpacityMask>
+      <ImageBrush Stretch="Uniform" ImageSource="pack://application:,,,/Core;component/Assets/ControllerUIIcons/skills_png/Spell_Enchantment_Sleep.png"/>
+    </Rectangle.OpacityMask>
+  </Rectangle>
+</Grid>)xaml";
 int badgeFrame = 0;
 int badgeFastFrames = 0;        // run every frame for a bit after opening
 void* badgeWidget = nullptr;    // only compared
@@ -1218,11 +1237,11 @@ bool AddHiddenMark(Badge& b, bool controller)
         return false;
     }
     const float size = controller ? kBadgeSizeC : kBadgeSize, inset = controller ? 6.0f : 5.0f;
-    char xaml[sizeof kHiddenXaml + 64];
+    char xaml[sizeof kHiddenXaml + 64]; // room for the %g digits
     std::snprintf(xaml, sizeof xaml, kHiddenXaml, size, size, inset, inset);
     void* mark = nullptr;
     At<void** (*)(void**, const char*)>(Id::ParseXaml)(&mark, xaml);
-    if (!mark || !IsType(mark, "Rectangle"))
+    if (!mark || !IsType(mark, "Grid"))
     {
         static bool logged = false;
         if (!logged)
