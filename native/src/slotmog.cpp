@@ -823,7 +823,9 @@ void __fastcall hk_SlotMaskCallback(void* ctx, uint8_t slot, uint64_t* item) {
 // callbacks per slot (same shape as the mask one). hidden = build nothing
 SlotItemCallback_t o_DummySlotVisual = nullptr;
 SlotItemCallback_t o_DummySlotMask = nullptr;
+thread_local int t_inDummy = 0;   // see hk_ItemHasDye
 void DummySlot(SlotItemCallback_t original, void* ctx, uint8_t slot, uint64_t* item) {
+    struct In { In() { ++t_inDummy; } ~In() { --t_inDummy; } } in;
     if (item && IsDonor(*item)) {
         if (!CallWithTemplate(original, ctx, slot, item, t_donor.tmpl)) Log("dummy: empty slot %u look not drawn", slot);
         return;
@@ -931,14 +933,6 @@ bool LookDyeLockedSEH(uint64_t item, bool& looked, empty_slots::Dye& dye) {
         return false;
     } __except (EXCEPTION_EXECUTE_HANDLER) { looked = false; return false; }
 }
-// don't wait for the lock, some of these are worker threads
-bool LookDye(uint64_t item, empty_slots::Dye* dye) {
-    if (item == NullHandle) return false;
-    std::unique_lock<std::recursive_mutex> lk(g_mx, std::try_to_lock);
-    if (!lk.owns_lock() || !g_world || NoLooks()) return false;
-    bool looked = false;
-    return LookDyeLockedSEH(item, looked, *dye);
-}
 bool __fastcall hk_ResolveItemDye(void* ctx, void* a, void* b, uint64_t* item, void* fallback, void* out) {
     if (item && IsDonor(*item)) {   // donor, see above
         if (!t_donor.dyed) return false;
@@ -955,6 +949,24 @@ bool __fastcall hk_ResolveItemDye(void* ctx, void* a, void* b, uint64_t* item, v
     if (!dyed) return false;   // fallback to template colours
     empty_slots::DyeScope scope(&dye);
     return o_ResolveItemDye(ctx, a, b, item, fallback, out);
+}
+
+// the dummy builder checks if the item HAS a dye before reading it, so answer that for looks too. only inside a
+// dummy slot, someone else reads the component right after a yes
+using ItemHasDye_t = bool(__fastcall*)(void*, uint64_t*);
+ItemHasDye_t o_ItemHasDye = nullptr;
+bool __fastcall hk_ItemHasDye(void* world, uint64_t* item) {
+    if (t_inDummy && item) {
+        if (IsDonor(*item)) return t_donor.dyed;
+        bool looked = false, dyed = false;
+        empty_slots::Dye dye{};
+        if (g_world && *item != NullHandle) {
+            std::lock_guard<std::recursive_mutex> lk(g_mx);
+            if (!NoLooks()) dyed = LookDyeLockedSEH(*item, looked, dye);
+        }
+        if (looked) return dyed;
+    }
+    return o_ItemHasDye(world, item);
 }
 
 bool FindLookTemplateSEH(Look& l) {
@@ -2170,6 +2182,7 @@ bool Start() {   // false = stay off
     struct { AddressId address; void* hk; void** orig; const char* name; } dummyHooks[] = {
         { AddressId::DummySlotVisual, (void*)&hk_DummySlotVisual, (void**)&o_DummySlotVisual, "dummy slot visual" },
         { AddressId::DummySlotMask, (void*)&hk_DummySlotMask, (void**)&o_DummySlotMask, "dummy slot mask" },
+        { AddressId::ItemHasDye, (void*)&hk_ItemHasDye, (void**)&o_ItemHasDye, "dummy item dye check" },
     };
     for (auto& m : dummyHooks) {
         void* tgt = reinterpret_cast<void*>(game_addresses::Address(m.address));
@@ -2184,7 +2197,7 @@ bool Start() {   // false = stay off
     empty_slots::SetLog(&Log);
 #endif
     if (!empty_slots::InstallDyes()) { Log("dyes: hook setup failed"); MH_RemoveHook(MH_ALL_HOOKS); return false; }
-    if (!empty_slots::Install({ &FindEmptySlotLooks, &GetCampMode, &HeldTwoHanded, &SelectedWeaponSet, &MakeFixedString, &ItemTemplates, &ItemType, &TwoHandedType, &CrossmogItem, &AfterEquipmentWalk, &LookDye })) {
+    if (!empty_slots::Install({ &FindEmptySlotLooks, &GetCampMode, &HeldTwoHanded, &SelectedWeaponSet, &MakeFixedString, &ItemTemplates, &ItemType, &TwoHandedType, &CrossmogItem, &AfterEquipmentWalk })) {
         Log("empty slots: hook setup failed");
         MH_RemoveHook(MH_ALL_HOOKS);
         return false;

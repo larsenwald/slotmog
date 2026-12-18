@@ -944,15 +944,10 @@ void ItemColorsWithDefaults(void* request, void* ref, void* equipment)
 
 using GetDye = void* (*)(void* world, uint64_t item);
 GetDye originalGetDye;
-// all dye reads, the level up screen and mirror don't go through the visual builder.
-// undyed look on a dyed item can't be handled here, some callers crash on nullptr
-thread_local Dye lookDyeValue{};
 void* GetDyeWithLooks(void* world, uint64_t item)
 {
     if (dyeActive)
         return dyeSet ? &dyeValue : nullptr;
-    if (cb.lookDye && cb.lookDye(item, &lookDyeValue))
-        return &lookDyeValue;
     return originalGetDye(world, item);
 }
 }
