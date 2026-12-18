@@ -33,6 +33,8 @@ struct Callbacks
     bool (*crossmogItem)(const void* equipable, uint64_t* character, uint8_t* slot, uint32_t* weaponFlags);
     // runs after every IterateEquipment call, gets the same callback
     void (*afterEquipmentWalk)(void** world, uint64_t* character, void** functor);
+    // true = look is dyed, *dye is set
+    bool (*lookDye)(uint64_t item, Dye* dye);
 };
 
 bool Install(const Callbacks& callbacks);

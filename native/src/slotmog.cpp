@@ -931,6 +931,14 @@ bool LookDyeLockedSEH(uint64_t item, bool& looked, empty_slots::Dye& dye) {
         return false;
     } __except (EXCEPTION_EXECUTE_HANDLER) { looked = false; return false; }
 }
+// don't wait for the lock, some of these are worker threads
+bool LookDye(uint64_t item, empty_slots::Dye* dye) {
+    if (item == NullHandle) return false;
+    std::unique_lock<std::recursive_mutex> lk(g_mx, std::try_to_lock);
+    if (!lk.owns_lock() || !g_world || NoLooks()) return false;
+    bool looked = false;
+    return LookDyeLockedSEH(item, looked, *dye);
+}
 bool __fastcall hk_ResolveItemDye(void* ctx, void* a, void* b, uint64_t* item, void* fallback, void* out) {
     if (item && IsDonor(*item)) {   // donor, see above
         if (!t_donor.dyed) return false;
@@ -2176,7 +2184,7 @@ bool Start() {   // false = stay off
     empty_slots::SetLog(&Log);
 #endif
     if (!empty_slots::InstallDyes()) { Log("dyes: hook setup failed"); MH_RemoveHook(MH_ALL_HOOKS); return false; }
-    if (!empty_slots::Install({ &FindEmptySlotLooks, &GetCampMode, &HeldTwoHanded, &SelectedWeaponSet, &MakeFixedString, &ItemTemplates, &ItemType, &TwoHandedType, &CrossmogItem, &AfterEquipmentWalk })) {
+    if (!empty_slots::Install({ &FindEmptySlotLooks, &GetCampMode, &HeldTwoHanded, &SelectedWeaponSet, &MakeFixedString, &ItemTemplates, &ItemType, &TwoHandedType, &CrossmogItem, &AfterEquipmentWalk, &LookDye })) {
         Log("empty slots: hook setup failed");
         MH_RemoveHook(MH_ALL_HOOKS);
         return false;
