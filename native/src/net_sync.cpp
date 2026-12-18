@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <algorithm>
 #include <atomic>
 #include <mutex>
 #include <set>
@@ -189,6 +190,8 @@ std::mutex g_mx;
 std::vector<Packet> g_outbox;    // network thread drains
 std::vector<Packet> g_inbox;     // game thread drains
 std::set<int> g_peers;           // host: who has slotmog
+std::vector<int> g_joined;       // host: last ActivePeerIds minus our own connection
+int g_localPeer = -1;            // host: our own connection
 std::set<int> g_wantFull;        // host: who needs the full list
 bool g_hostReady = false;        // peer: host has slotmog
 uint32_t g_sentRev = 0xffffffff; // host: last rev we sent
@@ -237,7 +240,10 @@ void onClientConnect(int peer, void *msg)
 		g_cb.log("net: peer %d joined, no mod", peer);
 		return;
 	}
-	if (b.find(g_suffix) != std::string::npos) return; // that's us
+	if (b.find(g_suffix) != std::string::npos) {
+		g_localPeer = peer;
+		return;
+	} // that's us
 	g_peers.insert(peer);
 	g_outbox.push_back({true, peer, "H"});
 	g_cb.log("net: peer %d joined, has mod", peer);
@@ -446,6 +452,17 @@ void peerWork(uint8_t *peer)
 		g_cb.log("net: ready on the %s connection", server ? "host" : "player");
 	}
 	keepProtocolFirst(peer);
+	if (server) {
+		auto arr = peer + OFF_ActivePeers;
+		auto buf = *reinterpret_cast<int32_t **>(arr);
+		uint32_t size = *reinterpret_cast<uint32_t *>(arr + 12);
+		std::vector<int> joined;
+		for (uint32_t i = 0; i < size && i < 64 && buf; i++)
+			if (buf[i] != g_localPeer && buf[i] > 1) joined.push_back(buf[i]); // 1 = host's own
+		std::sort(joined.begin(), joined.end());
+		std::lock_guard<std::mutex> lk(g_mx);
+		g_joined.swap(joined);
+	}
 	std::vector<Packet> out;
 	{
 		std::lock_guard<std::mutex> lk(g_mx);
@@ -711,6 +728,12 @@ void Tick(uint32_t rev, bool worldChanged)
 		g_outbox.push_back({true, peer, std::move(bytes)});
 	}
 	g_sentRev = rev;
+}
+
+std::vector<int> JoinedPeers()
+{
+	std::lock_guard<std::mutex> lk(g_mx);
+	return g_joined;
 }
 
 bool IsRemoteClient()

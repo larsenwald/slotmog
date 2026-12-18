@@ -1304,6 +1304,17 @@ int OwnerPeer(uint64_t chr) {
     return (user >> 16) <= 1 ? 1 : user >> 16;
 }
 
+// connection id -> player number. usually the same, but if someone leaves and rejoins you get connection 3 = player 4.
+// both go up in join order so match them by rank. exact match only if the counts differ. needs g_mx
+int PlayerOfPeer(int peer) {
+    std::vector<int> joined = net_sync::JoinedPeers();
+    std::set<int> players;
+    for (auto& [k, item] : g_seen) { const int o = OwnerPeer(k.first); if (o > 1) players.insert(o); }
+    auto at = std::find(joined.begin(), joined.end(), peer);
+    if (at != joined.end() && joined.size() == players.size()) return *std::next(players.begin(), at - joined.begin());
+    return peer;
+}
+
 // needs g_mx
 bool MayEdit(uint64_t chr) {
     if (net_sync::IsRemoteClient()) {
@@ -1319,9 +1330,10 @@ bool MayEdit(uint64_t chr) {
 net_sync::Uuids EditableBy(int peer) {
     net_sync::Uuids out;
     std::lock_guard<std::recursive_mutex> lk(g_mx);
+    const int player = PlayerOfPeer(peer);
     for (auto& [k, item] : g_seen) {
         Guid g;
-        if (OwnerPeer(k.first) == peer && UuidOf(k.first, g) &&
+        if (OwnerPeer(k.first) == player && UuidOf(k.first, g) &&
             std::find_if(out.begin(), out.end(), [&](auto const& u) { return u[0] == g.first && u[1] == g.second; }) == out.end())
             out.push_back({ g.first, g.second });
     }
@@ -1339,6 +1351,7 @@ void ApplyEditable(net_sync::Uuids const& uuids) {
 uint64_t OwnershipFingerprint() {
     uint64_t h = 1469598103934665603ull;
     for (auto& [k, item] : g_seen) { h = (h ^ k.first) * 1099511628211ull; h = (h ^ (uint64_t)(int64_t)OwnerPeer(k.first)) * 1099511628211ull; }
+    for (int p : net_sync::JoinedPeers()) h = (h ^ (uint64_t)p) * 1099511628211ull;   // rejoin changes this
     return h;
 }
 
@@ -1354,6 +1367,8 @@ void LogOwners() {
         if (line.size() > 400) { line += " ..."; break; }
     }
     Log("owners (%s):%s", net_sync::IsRemoteClient() ? "peer" : "host", line.empty() ? " none seen" : line.c_str());
+    if (!net_sync::IsRemoteClient())
+        for (int p : net_sync::JoinedPeers()) Log("players: connection %d is player %d", p, PlayerOfPeer(p));
 }
 
 // refresh whatever's different between the two lists
@@ -1397,7 +1412,7 @@ bool ApplyPeerOp(net_sync::Op const& op, int peer) {
     if (g_tidReservedFor) {
         auto live = LiveCharacters();
         auto it = live.find(key.first);
-        if (it == live.end() || OwnerPeer(it->second) != peer) {
+        if (it == live.end() || OwnerPeer(it->second) != PlayerOfPeer(peer)) {
             Log("net: peer %d can't edit %016llx%016llx", peer, op.uuid[0], op.uuid[1]);
             return false;
         }

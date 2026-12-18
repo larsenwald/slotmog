@@ -40,7 +40,8 @@ void Shutdown();                                            // dev unload only
 // every frame on the game thread. rev = bump when the list changes, worldChanged = loaded a save or a new level
 void Tick(uint32_t rev, bool worldChanged);
 
-bool IsRemoteClient(); // joined a host that has the mod
+bool IsRemoteClient();
+std::vector<int> JoinedPeers(); // host: other active players in join order
 void SendOp(Op const &op);
 
 }
