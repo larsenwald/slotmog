@@ -136,3 +136,5 @@ SIG(NoesisKeyboardFocusWithinDP, Rip, 24, 0x05f7a1f8, 0, "44 89 6C 24 28 48 89 7
 SIG(LsWidgetFocusedElementDP, Rip, 39, 0x05f9e258, 0, "48 8D 8D F0 00 00 00 E8 ?? ?? ?? ?? 90 C7 44 24 28 01 00 00 00 4C 89 64 24 20 4C 8B 08 4C 8D 05 ?? ?? ?? ?? 48 8D 15 ?? ?? ?? ??")
 SIG(LsWidgetShowTooltipCommandDP, Rip, 34, 0x06010d48, 0, "4C 89 65 18 48 8D 55 18 48 8D 8D 38 01 00 00 E8 ?? ?? ?? ?? 90 4C 8B 08 4C 8D 05 ?? ?? ?? ?? 48 8D 15 ?? ?? ?? ??")
 SIG(RPGStatsPtr, Rip, 3, 0x05fff858, 2, "48 8B 1D ?? ?? ?? ?? 48 8B CB E8 ?? ?? ?? ?? 48 8B CB E8 ?? ?? ?? ?? 48 8D 55 BF 48 8B CB E8")
+SIG(ResourceManagerPtr, Rip, 29, 0x06048958, 2, "4C 8D 47 04 BA D8 05 00 00 65 48 8B 04 25 58 00 00 00 48 8B 08 48 0F BE 0C 0A 48 8B 05 ?? ?? ?? ?? 48 8B 4C C8 20 48 83 C1 08 48 8B 01 BA 1B 00 00 00")
+SIG(GrowColorArray, Rip, 46, 0x0067b1e0, 2, "44 0F B6 6B 10 44 88 6D C0 33 C0 66 89 45 C1 88 45 C3 8B 4E 08 8B 46 0C 3B C8 7F 16 FF C0 8D 14 09 3B D0 0F 4C D0 3B CA 7D 08 48 8B CE E8 ?? ?? ?? ??")

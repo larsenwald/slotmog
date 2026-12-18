@@ -1370,6 +1370,31 @@ void MemSEH(uint64_t addr, int n) {
     } __except (EXCEPTION_EXECUTE_HANDLER) { Log("mem: bad address"); }
 }
 
+const char* FsStringSEH(uint32_t id) {
+    __try { const char* t = FsString(id); if (!t) return nullptr; for (int i = 0; i < 64; ++i) { if (!t[i]) return i ? t : nullptr; if (t[i] < 32 || t[i] > 126) return nullptr; } return t; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return nullptr; }
+}
+
+void ResDumpSEH(uint32_t type, uint32_t id) {
+    __try {
+        void* r = empty_slots::GameResource(type, id);
+        Log("res type %u id %08x (%s): %p", type, id, FsString(id) ? FsString(id) : "?", r);
+        if (!r) return;
+        auto q = reinterpret_cast<uint64_t*>(r);
+        for (int i = 0; i < 0x40; i += 4) {
+            char extra[200] = {};
+            int n = 0;
+            for (int k = 0; k < 4; ++k) {   // low + high half
+                for (uint32_t half : { (uint32_t)q[i + k], (uint32_t)(q[i + k] >> 32) }) {
+                    const char* t = half && half != 0xFFFFFFFF ? FsStringSEH(half) : nullptr;
+                    if (t && n < 180) n += snprintf(extra + n, sizeof extra - n, " [%x:%.30s]", i * 8 + k * 8, t);
+                }
+            }
+            Log("  +%03x: %016llx %016llx %016llx %016llx%s", i * 8, q[i], q[i + 1], q[i + 2], q[i + 3], extra);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { Log("res: exception"); }
+}
+
 void CompsSEH(uint64_t h) {
     __try {
         auto k = EquippedAt(h);
@@ -1932,6 +1957,8 @@ void __fastcall hk_ReloadProc(uint8_t* system, void** worldRef) {
                 Guid g; if (c.h && UuidOf(c.h, g)) Log("looks: %016llx is %016llx%016llx", c.h, g.first, g.second);
             }
             else if (c.op == "comps") CompsSEH(c.h);
+            else if (c.op == "resn") ResDumpSEH(slot >= 0 ? (uint32_t)slot : 0, MakeFixedString(guid));
+            else if (c.op == "res") ResDumpSEH(slot >= 0 ? (uint32_t)slot : 0, guid[0] ? (uint32_t)strtoul(guid, nullptr, 16) : empty_slots::devLastVisual);
             else if (c.op == "inv") InvDump(c.h);
             else if (c.op == "picker") {
                 char uuid[37];
@@ -1955,7 +1982,7 @@ void __fastcall hk_ReloadProc(uint8_t* system, void** worldRef) {
             else Log("unknown cmd %s", c.op.c_str());
         }
 #endif
-        blanked = BlankRecoloured();
+        if (!empty_slots::MaterialDefaultsReady()) blanked = BlankRecoloured();   // recolour in place
         for (auto& [k, h] : blanked) SyncSlotNowSEH(h, k.second);
         rl.assign(g_reload.begin(), g_reload.end());
         g_reload.clear();

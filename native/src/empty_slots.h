@@ -42,6 +42,13 @@ void AddPaperdollLook(void* request, uint8_t slot, void* params);
 // Dyes. Colours come from the item's Dye component (ResolveItemDye). A look should show the dye of the item
 // it came from, not whoever is wearing it, so that read is answered by us while a look is being built.
 bool InstallDyes();
+// bank type: 0 visual, 5 material, 27 material preset. nullptr if missing
+void* GameResource(uint32_t type, uint32_t id);
+// True if we found what's needed to recolour in place. Otherwise a recolour rebuilds the model.
+bool MaterialDefaultsReady();
+#ifndef SLOTMOG_RELEASE
+extern uint32_t devLastVisual; // dev
+#endif
 struct DyeScope
 { // nullptr = no dye
     explicit DyeScope(const Dye* dye);

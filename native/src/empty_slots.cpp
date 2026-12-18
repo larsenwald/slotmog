@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdio>
+#include <cstring>
 #include <intrin.h>
 #include "MinHook.h"
 #include "game_addresses.h"
@@ -25,6 +26,31 @@ T Game(AddressId id)
 {
     return game_addresses::Get<T>(id);
 }
+}
+
+void* GameResource(uint32_t type, uint32_t id)
+{
+    auto global = reinterpret_cast<uint8_t**>(game_addresses::Address(AddressId::ResourceManagerPtr));
+    uint8_t* manager = global ? *global : nullptr;
+    if (!manager)
+        return nullptr;
+    auto tls = *reinterpret_cast<uint8_t**>(__readgsqword(0x58));
+    const int8_t index = *reinterpret_cast<int8_t*>(tls + 0x5d8);
+    auto container = *reinterpret_cast<uint8_t**>(manager + index * 8 + 0x20);
+    if (!container)
+        return nullptr;
+    container += 8;
+    using Get = void* (*)(void*, uint32_t, const uint32_t*);
+    return (*reinterpret_cast<Get**>(container))[5](container, type, &id);
+}
+
+bool MaterialDefaultsReady()
+{
+    return game_addresses::Address(AddressId::ResourceManagerPtr) && game_addresses::Address(AddressId::GrowColorArray);
+}
+
+namespace
+{
 template <class T>
 T& Field(void* object, size_t offset)
 {
@@ -154,6 +180,107 @@ bool SetWeaponSockets(void* request, void* itemTemplate, uint8_t slot, uint8_t d
     return Field<uint32_t>(request, 0x10) != 0xFFFFFFFF;
 }
 
+#ifndef SLOTMOG_RELEASE
+}
+uint32_t devLastVisual = 0xFFFFFFFF;
+namespace
+{
+#endif
+
+// colours that aren't in the request (+0x38) keep whatever the last dye set, so put all of them in.
+// visual (bank 0): { object, material, lod } x 0xC at +0x68. material (bank 5): vec3 params x 0x24 at +0x70
+constexpr uint32_t BankVisual = 0, BankMaterial = 5;
+struct ColorEntry
+{
+    uint32_t name;
+    float value[3];
+    uint8_t enabled, pad[3];
+};
+static_assert(sizeof(ColorEntry) == 0x14, "request colour entry");
+struct ColorList
+{
+    ColorEntry* items;
+    int32_t capacity, size;
+};
+
+bool HasColor(const ColorList& list, uint32_t name)
+{
+    for (int i = 0; i < list.size; ++i)
+        if (list.items[i].name == name)
+            return true;
+    return false;
+}
+
+void AddMaterialDefaults(ColorList& list, uint32_t materialId)
+{
+    auto material = static_cast<uint8_t*>(GameResource(BankMaterial, materialId));
+    if (!material)
+        return;
+    auto params = Field<uint8_t*>(material, 0x70);
+    const int count = Field<int32_t>(material, 0x7c);
+    if (!params || count <= 0 || count > 256)
+        return;
+    for (int i = 0; i < count; ++i)
+    {
+        uint8_t* p = params + i * 0x24;
+        const uint32_t name = Field<uint32_t>(p, 0);
+        if (name == 0xFFFFFFFF || HasColor(list, name))
+            continue;
+        if (list.size >= list.capacity)
+        {
+            Game<void (*)(ColorList*, int)>(AddressId::GrowColorArray)(&list, list.capacity * 2 > list.size + 1 ? list.capacity * 2 : list.size + 1);
+            if (list.size >= list.capacity)
+                return;
+        }
+        ColorEntry& e = list.items[list.size];
+        e.name = 0xFFFFFFFF;
+        Game<SetFixedString>(AddressId::AssignFixedString)(&e.name, &name);
+        std::memcpy(e.value, p + 8, sizeof e.value);
+        e.enabled = 1;
+        e.pad[0] = e.pad[1] = e.pad[2] = 0;
+        ++list.size;
+    }
+}
+
+void AddMaterialDefaultsSEH(void* request)
+{
+    __try
+    {
+        auto& list = Field<ColorList>(request, 0x38);
+        auto visuals = Field<uint32_t*>(request, 0);
+        const int count = Field<int32_t>(request, 0xc);
+        if (!visuals || count <= 0 || count > 64)
+            return;
+        for (int v = 0; v < count; ++v)
+        {
+            auto visual = static_cast<uint8_t*>(GameResource(BankVisual, visuals[v]));
+            if (!visual)
+                continue;
+            auto objects = Field<uint8_t*>(visual, 0x68);
+            const int n = Field<int32_t>(visual, 0x74);
+            if (!objects || n <= 0 || n > 256)
+                continue;
+            uint32_t done[16];
+            int doneCount = 0; // LODs share materials
+            for (int o = 0; o < n; ++o)
+            {
+                const uint32_t materialId = Field<uint32_t>(objects + o * 0xC, 4);
+                bool seen = false;
+                for (int k = 0; k < doneCount; ++k)
+                    seen |= done[k] == materialId;
+                if (seen)
+                    continue;
+                if (doneCount < 16)
+                    done[doneCount++] = materialId;
+                AddMaterialDefaults(list, materialId);
+            }
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+    }
+}
+
 thread_local bool dyeActive = false;
 thread_local Dye dyeValue{};
 thread_local bool dyeSet = false; // dyeActive = we answer, dyeSet = with dyeValue (otherwise no dye)
@@ -173,6 +300,12 @@ bool FillVisuals(void* request, void* itemTemplate, const void* body, uint8_t sl
     if (Game<bool (*)(void*, const void*)>(AddressId::HasEquipmentVisualFlag)(equipment, body))
         Field<uint32_t>(request, 0x1c) |= 0x20;
     Field<uint32_t>(request, 0x1c) |= Game<SlotFlags>(AddressId::EquipmentSlotFlags)(1, slot);
+#ifndef SLOTMOG_RELEASE
+    if (Field<int>(request, 0xc) > 0 && Field<void*>(request, 0))
+    {
+        devLastVisual = *Field<uint32_t*>(request, 0);
+    }
+#endif
     if (dye)
     { // stock colour step but it reads the look's dye
         struct
@@ -186,9 +319,11 @@ bool FillVisuals(void* request, void* itemTemplate, const void* body, uint8_t sl
     else if (void* colors = Field<void*>(equipment, 0x330))
     {
         Game<ApplyColors>(AddressId::ApplyTemplateColors)(colors, &Field<uint64_t>(request, 0x38));
-        if (Field<int>(request, 0x44))
-            Field<uint8_t>(request, 0x53) |= 1;
     }
+    if (MaterialDefaultsReady())
+        AddMaterialDefaultsSEH(request);
+    if (Field<int>(request, 0x44))
+        Field<uint8_t>(request, 0x53) |= 1;
     return true;
 }
 
@@ -483,7 +618,6 @@ void MaskIterator(void** world, uint64_t* character, void** functor)
     if (_ReturnAddress() == Game<void*>(AddressId::MaskIteratorReturn) && functor[1] == Game<void*>(AddressId::SlotMaskCallback))
         AddEmptyMasks(world, character, functor);
 }
-
 }
 
 void SetLog(void (*log)(const char*, ...))
@@ -785,6 +919,27 @@ DyeScope::~DyeScope()
 
 namespace
 {
+// items wearing a look: stock colours first, then AddMaterialDefaults
+using ItemColors = void (*)(void* request, void* ref, void* equipment);
+ItemColors originalItemColors;
+void ItemColorsWithDefaults(void* request, void* ref, void* equipment)
+{
+    originalItemColors(request, ref, equipment);
+    if (!request || !ref || !MaterialDefaultsReady())
+        return;
+    const uint64_t item = Field<uint64_t>(ref, 0x10);
+    if (!dyeActive)
+    { // only ones with a look
+        void* real = nullptr;
+        void* shown = item != NullItem && cb.itemTemplates ? cb.itemTemplates(item, &real) : nullptr;
+        if (!shown || !real || shown == real)
+            return;
+    }
+    AddMaterialDefaultsSEH(request);
+    if (Field<int>(request, 0x44))
+        Field<uint8_t>(request, 0x53) |= 1;
+}
+
 using GetDye = void* (*)(void* world, uint64_t item);
 GetDye originalGetDye;
 void* GetDyeWithLooks(void* world, uint64_t item)
@@ -798,7 +953,9 @@ void* GetDyeWithLooks(void* world, uint64_t item)
 bool InstallDyes()
 {
     return MH_CreateHook(Game<void*>(AddressId::GetItemDyeComponent), &GetDyeWithLooks,
-                         reinterpret_cast<void**>(&originalGetDye)) == MH_OK;
+                         reinterpret_cast<void**>(&originalGetDye)) == MH_OK &&
+           MH_CreateHook(Game<void*>(AddressId::ApplyItemColors), &ItemColorsWithDefaults,
+                         reinterpret_cast<void**>(&originalItemColors)) == MH_OK;
 }
 
 }
