@@ -102,6 +102,12 @@ Preview g_preview;
 bool NoLooks() { return g_slots.empty() && !g_preview.active; }
 bool PreviewAt(LookKey const& key) { return g_preview.active && g_preview.key == key; }
 std::set<LookKey> g_hidden;
+// same model but new colours: draw the slot empty for one rebuild, then draw it again. otherwise the old dye's
+// colours stick, the game only writes the ones it's given
+std::set<LookKey> g_blank;
+struct Drawn { uint32_t id; bool dyed; empty_slots::Dye dye; };
+std::map<LookKey, Drawn> g_drawn;                       // last drawn
+bool Blank(LookKey const& key) { return !g_blank.empty() && g_blank.count(key); }
 std::atomic<uint32_t> g_rev{ 0 };                       // bump when g_slots or g_hidden change (co-op)
 bool g_netWorldChanged = false;
 std::unordered_map<std::string, uint32_t> g_templateIds; // one FixedString per guid, kept
@@ -532,11 +538,11 @@ bool FindEmptySlotLooks(void* world, uint64_t chr, empty_slots::Looks& looks) {
     };
     for (auto it = g_slots.lower_bound({ g, 0 }); it != g_slots.end() && it->first.first == g; ++it) {
         int slot = it->first.second;
-        if (slot >= empty_slots::SlotCount || g_hidden.count(it->first) || PreviewAt(it->first)) continue;
+        if (slot >= empty_slots::SlotCount || g_hidden.count(it->first) || PreviewAt(it->first) || Blank(it->first)) continue;
         if (!it->second.resolved) LookByUuid(it->first);
         take(slot, it->second);
     }
-    if (g_preview.active && g_preview.key.first == g && g_preview.key.second < empty_slots::SlotCount)
+    if (g_preview.active && g_preview.key.first == g && g_preview.key.second < empty_slots::SlotCount && !Blank(g_preview.key))
         take(g_preview.key.second, g_preview.look);
     return found;
 }
@@ -607,10 +613,12 @@ uint8_t GetCampMode(void* world, uint64_t chr) {
 
 // needs g_mx
 bool HiddenItem(uint64_t item) {
-    if (g_hidden.empty() || item == NullHandle) return false;
+    if ((g_hidden.empty() && g_blank.empty()) || item == NullHandle) return false;
     SlotKey k = EquippedAt(item);
     Guid g;
-    return k.second >= 0 && UuidOf(k.first, g) && g_hidden.count({ g, k.second }) && !PreviewAt({ g, k.second });
+    if (k.second < 0 || !UuidOf(k.first, g)) return false;
+    const LookKey key{ g, k.second };
+    return Blank(key) || (g_hidden.count(key) && !PreviewAt(key));
 }
 
 Look const* LookForItem(uint64_t item) {
@@ -902,6 +910,8 @@ void RestoreLooks(save_looks::Records const& records, bool unloading) {
     g_names.clear();
     g_reload.clear();
     g_pdSlots.clear();
+    g_blank.clear();
+    g_drawn.clear();
     g_pd = nullptr;
     g_queue.clear();
     g_menuTarget = {}; g_emptyMenuTarget = {};
@@ -1065,6 +1075,9 @@ void SetPreview(uint64_t chr, int slot, uint64_t itemHandle, std::string const& 
     }
     if (l.guid.empty() || !ResolveLookSEH(l)) { Log("preview: no look for %s", itemUuid.c_str()); return; }
     g_preview.active = true; g_preview.key = { g, slot }; g_preview.look = l;
+#ifndef SLOTMOG_RELEASE
+    Log("preview: slot %d look %s", slot, l.guid.c_str());
+#endif
     RefreshSlot(chr, slot);
 }
 
@@ -1423,7 +1436,8 @@ enum MenuAction {
     MA_Change = kMenuBase, MA_Remove, MA_Hide, MA_Show,
     MA_EmptyChange, MA_EmptyRemove, MA_EmptyHide, MA_EmptyShow,
     MA_Dye, MA_RemoveDye, MA_EmptyDye, MA_EmptyRemoveDye,
-    MA_Last = MA_EmptyRemoveDye
+    MA_Header,                       // greyed out heading
+    MA_Last = MA_Header
 };
 bool EmptySlotAction(int id) { return (id >= MA_EmptyChange && id <= MA_EmptyShow) || id == MA_EmptyDye || id == MA_EmptyRemoveDye; }
 bool LookDyed(Look const& l) { return l.guid.find('+') != std::string::npos; }
@@ -1453,12 +1467,17 @@ void SetRowHeader(uint8_t* row, const char* text) {   // ls::STDString at +0x48:
     size = (uint32_t)n;
 }
 
-bool AddRowSEH(void* coll, uint8_t* src, int id, const char* text) {
+// {vtable, owner, u32 id, value}. IsTitle = heading, IsIndented = indented, like "Send To"
+enum RowStyle { RowPlain, RowTitle, RowIndented };
+constexpr size_t kRowIsIndented = 0x98, kRowIsTitle = 0xc8;
+bool AddRowSEH(void* coll, uint8_t* src, int id, const char* text, RowStyle style = RowPlain) {
     __try {
         void* row = nullptr;
-        o_RowCreate(&row, id, src, 1);
+        o_RowCreate(&row, id, src, style == RowTitle ? 0 : 1);
         if (!row) return false;
         SetRowHeader(reinterpret_cast<uint8_t*>(row), text);
+        if (style == RowTitle) reinterpret_cast<uint8_t*>(row)[kRowIsTitle] = 1;
+        if (style == RowIndented) reinterpret_cast<uint8_t*>(row)[kRowIsIndented] = 1;
         o_RowAdd(coll, row);
         auto rc = reinterpret_cast<uint8_t*>(row) + 0x10;       // collection has its own ref
         (*reinterpret_cast<void(__fastcall**)(void*)>(*reinterpret_cast<uint8_t**>(rc) + 0x20))(rc);
@@ -1493,11 +1512,15 @@ void AppendSlotRows(MenuBuild const& mb) {
     }
     uint8_t src[0x80];
     memcpy(src, mb.src, sizeof src);
-    if (CanChangeAppearance()) AddRowSEH(mb.coll, src, MA_Change, "Change Appearance");
-    if (hasLook) AddRowSEH(mb.coll, src, MA_Remove, "Remove Appearance");
-    if (hasLook && CanChangeAppearance() && DyeableSlot(at.second)) AddRowSEH(mb.coll, src, MA_Dye, "Dye Appearance");
-    if (dyed) AddRowSEH(mb.coll, src, MA_RemoveDye, "Remove Dye");
-    if (at.second != 0 && at.second != 16) AddRowSEH(mb.coll, src, hidden ? MA_Show : MA_Hide, hidden ? "Show" : "Hide");
+    // same layout as "Send To"
+    const bool change = CanChangeAppearance(), canHide = at.second != 0 && at.second != 16;
+    if (!change && !hasLook && !canHide) return;
+    AddRowSEH(mb.coll, src, MA_Header, "Appearance", RowTitle);
+    if (change) AddRowSEH(mb.coll, src, MA_Change, "Change", RowIndented);
+    if (hasLook) AddRowSEH(mb.coll, src, MA_Remove, "Remove", RowIndented);
+    if (hasLook && change && DyeableSlot(at.second)) AddRowSEH(mb.coll, src, MA_Dye, "Dye", RowIndented);
+    if (dyed) AddRowSEH(mb.coll, src, MA_RemoveDye, "Remove Dye", RowIndented);
+    if (canHide) AddRowSEH(mb.coll, src, hidden ? MA_Show : MA_Hide, hidden ? "Show" : "Hide", RowIndented);
 }
 
 void __fastcall hk_MenuPopulate(void* system, void* ctx) {
@@ -1818,6 +1841,36 @@ void KeepLookTypesSEH() {
     } __except (EXCEPTION_EXECUTE_HANDLER) { Log("weapon types: crashed"); }
 }
 
+// empty if hidden or no look. needs g_mx
+bool DrawnLook(LookKey const& key, Drawn& out) {
+    Look* l = nullptr;
+    if (PreviewAt(key)) l = &g_preview.look;
+    else if (!g_hidden.count(key)) { auto it = g_slots.find(key); if (it != g_slots.end()) { if (!it->second.resolved) LookByUuid(key); l = &it->second; } }
+    if (!l || l->id == UINT32_MAX) return false;
+    out = { l->id, l->dyed, l->dye };
+    return true;
+}
+
+// slots that only change colour, empty for this rebuild. needs g_mx
+std::vector<std::pair<LookKey, uint64_t>> BlankRecoloured() {
+    std::vector<std::pair<LookKey, uint64_t>> blanked;
+    for (auto& [h, slots] : g_pdSlots) {
+        Guid g;
+        if (!g_reload.count(h) || !UuidOf(h, g)) continue;
+        for (uint8_t slot : slots) {
+            const LookKey key{ g, slot };
+            Drawn now;
+            if (!DrawnLook(key, now)) { g_drawn.erase(key); continue; }
+            auto was = g_drawn.find(key);
+            const bool recoloured = was == g_drawn.end() || (was->second.id == now.id &&
+                (was->second.dyed != now.dyed || (now.dyed && (was->second.dye.lo != now.dye.lo || was->second.dye.hi != now.dye.hi))));
+            g_drawn[key] = now;
+            if (recoloured && g_blank.insert(key).second) blanked.push_back({ key, h });
+        }
+    }
+    return blanked;
+}
+
 void __fastcall hk_ReloadProc(uint8_t* system, void** worldRef) {
     {
         std::lock_guard<std::recursive_mutex> lk(g_mx);
@@ -1828,7 +1881,7 @@ void __fastcall hk_ReloadProc(uint8_t* system, void** worldRef) {
             g_applied.clear(); g_seen.clear(); g_names.clear();
             g_preview = {}; g_pickCache = {};
             g_menuTarget = {}; g_emptyMenuTarget = {};
-            g_reload.clear(); g_pdSlots.clear();
+            g_reload.clear(); g_pdSlots.clear(); g_blank.clear(); g_drawn.clear();
             std::lock_guard<std::mutex> uiLock(ui::mx);
 #ifndef SLOTMOG_RELEASE
             ui::pickRequest = {};
@@ -1853,6 +1906,7 @@ void __fastcall hk_ReloadProc(uint8_t* system, void** worldRef) {
     }
     std::vector<uint64_t> rl;
     std::map<uint64_t, std::vector<uint8_t>> pds;
+    std::vector<std::pair<LookKey, uint64_t>> blanked;
     {
         std::lock_guard<std::recursive_mutex> lk(g_mx);
         if (g_queue.empty() && g_reload.empty()) return;
@@ -1901,12 +1955,23 @@ void __fastcall hk_ReloadProc(uint8_t* system, void** worldRef) {
             else Log("unknown cmd %s", c.op.c_str());
         }
 #endif
+        blanked = BlankRecoloured();
+        for (auto& [k, h] : blanked) SyncSlotNowSEH(h, k.second);
         rl.assign(g_reload.begin(), g_reload.end());
         g_reload.clear();
         pds.swap(g_pdSlots);
     }
     for (auto h : rl) ReloadCharacterSEH(system, worldRef, &h);
     for (auto& [h, slots] : pds) RefreshPaperdoll(h, *worldRef, slots);
+    if (!blanked.empty()) {   // draw it again next frame
+        std::lock_guard<std::recursive_mutex> lk(g_mx);
+        for (auto& [k, h] : blanked) {
+            g_blank.erase(k);
+            SyncSlotNowSEH(h, k.second);
+            g_reload.insert(h);
+            g_pdSlots[h].push_back((uint8_t)k.second);
+        }
+    }
 }
 
 // don't install too early. on a slow start we hooked while the game was still in its static init and it crashed in

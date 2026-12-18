@@ -1434,8 +1434,7 @@ void UpdateBadges(uint8_t* manager)
 }
 
 // Badge hover label: "Slotmogged to <look>" or "Hidden".
-// Can't use a ToolTip, only one shows at a time and the item already has one. So it's our own canvas in the
-// widget's root grid. Badges don't get mouse events so check the cursor against the bounds.
+// own canvas, the game only shows one tooltip and the item already has it
 constexpr char kHoverXaml[] = R"xaml(<Canvas
   xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
   xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
@@ -1454,12 +1453,17 @@ constexpr char kHoverXaml[] = R"xaml(<Canvas
           </Style.Triggers>
         </Style>
       </Border.Style>
-      <ls:LSNineSliceImage Style="{DynamicResource DefaultTooltip9Slice}" MinWidth="0" MinHeight="0" Padding="86,66">
+      <Grid>
+        <ls:LSNineSliceImage x:Name="SlotmogHoverImage" Style="{DynamicResource DefaultTooltip9Slice}" MinWidth="0" MinHeight="0"
+          Width="{Binding ActualWidth, ElementName=SlotmogHoverFrame}" Height="{Binding ActualHeight, ElementName=SlotmogHoverFrame}"/>
+        <Border x:Name="SlotmogHoverFrame" Margin="{Binding Margin, ElementName=SlotmogHoverImage}" Padding="86,66"
+          HorizontalAlignment="Left" VerticalAlignment="Top">
         <StackPanel Orientation="Horizontal">
           <TextBlock x:Name="SlotmogHoverPrefix" Text="Slotmogged to " Foreground="{DynamicResource TooltipColor.Secondary}" FontSize="{DynamicResource SmallFontSize}" TextWrapping="NoWrap"/>
           <TextBlock x:Name="SlotmogHoverName" Foreground="{DynamicResource LS_tint100}" FontSize="{DynamicResource SmallFontSize}" TextWrapping="NoWrap"/>
         </StackPanel>
-      </ls:LSNineSliceImage>
+        </Border>
+      </Grid>
     </Border>
   </Grid>
 </Canvas>)xaml";
