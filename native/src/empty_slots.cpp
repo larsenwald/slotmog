@@ -617,6 +617,8 @@ void MaskIterator(void** world, uint64_t* character, void** functor)
     originalIterate(world, character, functor);
     if (_ReturnAddress() == Game<void*>(AddressId::MaskIteratorReturn) && functor[1] == Game<void*>(AddressId::SlotMaskCallback))
         AddEmptyMasks(world, character, functor);
+    if (cb.afterEquipmentWalk)
+        cb.afterEquipmentWalk(world, character, functor);
 }
 }
 

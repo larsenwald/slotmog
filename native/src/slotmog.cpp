@@ -765,9 +765,14 @@ uint8_t __fastcall hk_ItemVisualKind(void* worldRef, uint64_t* item) {
     return o_ItemVisualKind(worldRef, item);
 }
 
+// item standing in for an empty slot on a dummy, see DummySlot
+struct DonorLook { uint64_t item = NullHandle; void* tmpl = nullptr; bool dyed = false; empty_slots::Dye dye{}; };
+thread_local DonorLook t_donor;
+bool IsDonor(uint64_t item) { return t_donor.tmpl && item == t_donor.item; }
 void* ItemTemplatesLockedSEH(uint64_t item, void** real) {
     __try {
         *real = FindTemplate(RealTemplateId(item));
+        if (*real && IsDonor(item)) return t_donor.tmpl;
         if (!*real || HiddenItem(item)) return nullptr;
         Look const* look = LookForItem(item);
         return look && look->tmpl ? look->tmpl : *real;
@@ -791,24 +796,99 @@ void* LookTemplateForSEH(uint64_t item) {
     return LookTemplateForLockedSEH(item);
 }
 
-bool MaskSwapped(void* ctx, uint8_t slot, uint64_t* item, void* look) {
+// call (ctx, slot, &item) with the item's template swapped for the look's
+using SlotItemCallback_t = void(__fastcall*)(void* ctx, uint8_t slot, uint64_t* item);
+bool CallWithTemplate(SlotItemCallback_t fn, void* ctx, uint8_t slot, uint64_t* item, void* look) {
     __try {
         auto* real = reinterpret_cast<uint8_t*>(At<GetComponent_t>(RVA_GetItemComponent)(g_world, *item));
         if (!real) return false;
         void** t = reinterpret_cast<void**>(real + OFF_ItemTemplate);
         void* saved = *t;
         *t = look;
-        o_SlotMaskCallback(ctx, slot, item);
+        fn(ctx, slot, item);
         *t = saved;
         return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) { Log("exception in mask hook (slot %u)", slot); return false; }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { Log("exception in slot callback (slot %u)", slot); return false; }
 }
 
 void __fastcall hk_SlotMaskCallback(void* ctx, uint8_t slot, uint64_t* item) {
     if (g_world && HiddenItemLocked(*item)) return;   // hidden, show the body
     void* look = g_world ? LookTemplateForSEH(*item) : nullptr;
-    if (look && MaskSwapped(ctx, slot, item, look)) return;
+    if (look && CallWithTemplate(o_SlotMaskCallback, ctx, slot, item, look)) return;
     o_SlotMaskCallback(ctx, slot, item);
+}
+
+// level up and magic mirror
+// respec dummies. they wear the real items and build from the template through two
+// callbacks per slot (same shape as the mask one). hidden = build nothing
+SlotItemCallback_t o_DummySlotVisual = nullptr;
+SlotItemCallback_t o_DummySlotMask = nullptr;
+void DummySlot(SlotItemCallback_t original, void* ctx, uint8_t slot, uint64_t* item) {
+    if (item && IsDonor(*item)) {
+        if (!CallWithTemplate(original, ctx, slot, item, t_donor.tmpl)) Log("dummy: empty slot %u look not drawn", slot);
+        return;
+    }
+    if (item && g_world && HiddenItemLocked(*item)) return;
+    void* look = (item && g_world) ? LookTemplateForSEH(*item) : nullptr;
+    if (look && CallWithTemplate(original, ctx, slot, item, look)) return;
+    original(ctx, slot, item);
+}
+void __fastcall hk_DummySlotVisual(void* ctx, uint8_t slot, uint64_t* item) { DummySlot(o_DummySlotVisual, ctx, slot, item); }
+void __fastcall hk_DummySlotMask(void* ctx, uint8_t slot, uint64_t* item) { DummySlot(o_DummySlotMask, ctx, slot, item); }
+
+// dummy callbacks don't run for empty slots. so after the walk run them again with some other item of the
+// character's (donor) dressed up as the look
+void* g_dummyVisualCall = nullptr;   // goes through a thunk
+void* g_dummyMaskCall = nullptr;
+
+bool DummyCallbackSEH(void** functor, void*& call) {
+    __try { call = functor && functor[0] ? *static_cast<void**>(functor[0]) : nullptr; return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+uint64_t EquippedItemIn(void* world, uint64_t chr, uint8_t slot) {
+    uint64_t item = NullHandle;
+    At<uint64_t* (*)(uint64_t*, void*, uint64_t*, uint8_t, bool)>(AddressId::FindEquippedItem)(&item, world, &chr, slot, false);
+    return item;
+}
+
+void DummyEmptySlotsSEH(void* world, uint64_t chr, void** functor, SlotItemCallback_t call) {
+    __try {
+        empty_slots::Looks looks;
+        if (!FindEmptySlotLooks(world, chr, looks)) return;
+        uint64_t donor = NullHandle;
+        for (uint8_t slot : { 8, 1, 9, 10, 2, 0, 11, 7, 12, 17, 18 })
+            if ((donor = EquippedItemIn(world, chr, slot)) != NullHandle) break;
+        if (donor == NullHandle) return;
+        for (uint8_t slot = 0; slot < empty_slots::SlotCount; ++slot) {
+            if (!looks.templates[slot] || (slot >= 3 && slot <= 6) || slot == 16) continue;   // weapons stay stowed
+            if (EquippedItemIn(world, chr, slot) != NullHandle) continue;
+            t_donor = { donor, looks.templates[slot], looks.dyed[slot], looks.dyes[slot] };
+            uint64_t ref = donor;
+            call(reinterpret_cast<uint8_t*>(functor) + 8, slot, &ref);
+            t_donor = {};
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { t_donor = {}; Log("dummy: crashed"); }
+}
+
+void AfterEquipmentWalk(void** world, uint64_t* chr, void** functor) {
+    if (!world || !chr || !g_world || *world != g_world || (!g_dummyVisualCall && !g_dummyMaskCall)) return;
+    void* call = nullptr;
+    if (!DummyCallbackSEH(functor, call) || !call || (call != g_dummyVisualCall && call != g_dummyMaskCall)) return;
+    std::lock_guard<std::recursive_mutex> lk(g_mx);
+    if (NoLooks()) return;
+    DummyEmptySlotsSEH(*world, *chr, functor, reinterpret_cast<SlotItemCallback_t>(call));
+}
+
+// thunk (mov rcx, [rcx+18h]; jmp callback) sits right before the mask one
+void* DummyVisualThunk() {
+    auto visual = reinterpret_cast<uint8_t*>(game_addresses::Address(AddressId::DummySlotVisual));
+    auto mask = reinterpret_cast<uint8_t*>(game_addresses::Address(AddressId::DummySlotMask));
+    if (!visual || !mask) return nullptr;
+    uint8_t* thunk = mask - 0x10;
+    static const uint8_t code[] = { 0x48, 0x8B, 0x49, 0x18, 0xE9 };
+    if (memcmp(thunk, code, sizeof code) != 0) return nullptr;
+    return thunk + 9 + *reinterpret_cast<int32_t*>(thunk + 5) == visual ? thunk : nullptr;
 }
 
 bool EquipBuildSwapped(void*& ret, void* out, uint8_t slot, uint64_t* ref, void* params, char flag, void* look) {
@@ -852,6 +932,11 @@ bool LookDyeLockedSEH(uint64_t item, bool& looked, empty_slots::Dye& dye) {
     } __except (EXCEPTION_EXECUTE_HANDLER) { looked = false; return false; }
 }
 bool __fastcall hk_ResolveItemDye(void* ctx, void* a, void* b, uint64_t* item, void* fallback, void* out) {
+    if (item && IsDonor(*item)) {   // donor, see above
+        if (!t_donor.dyed) return false;
+        empty_slots::DyeScope scope(&t_donor.dye);
+        return o_ResolveItemDye(ctx, a, b, item, fallback, out);
+    }
     bool looked = false, dyed = false;
     empty_slots::Dye dye{};
     if (item && g_world && *item != NullHandle) {
@@ -1400,6 +1485,7 @@ void CompsSEH(uint64_t h) {
     __try {
         auto k = EquippedAt(h);
         auto u = reinterpret_cast<uint64_t*>(GetComponentRaw(g_world, h, TID_Uuid, 0x10));
+        Log("comps %016llx: eclItem %p", h, At<GetComponent_t>(RVA_GetItemComponent)(g_world, h));
         Log("comps %016llx: gov %p owner %016llx slot %d uuid %016llx%016llx", h, GovTemplateId(h), k.first, k.second, u ? u[0] : 0, u ? u[1] : 0);
     } __except (EXCEPTION_EXECUTE_HANDLER) { Log("comps: exception"); }
 }
@@ -2072,11 +2158,25 @@ bool Start() {   // false = stay off
         void* tgt = At<void*>(m.address);
         if (MH_CreateHook(tgt, m.hk, m.orig) != MH_OK) { Log("%s: hook failed", m.name); MH_RemoveHook(MH_ALL_HOOKS); return false; }
     }
+    // optional, level up and magic mirror just show the real items
+    struct { AddressId address; void* hk; void** orig; const char* name; } dummyHooks[] = {
+        { AddressId::DummySlotVisual, (void*)&hk_DummySlotVisual, (void**)&o_DummySlotVisual, "dummy slot visual" },
+        { AddressId::DummySlotMask, (void*)&hk_DummySlotMask, (void**)&o_DummySlotMask, "dummy slot mask" },
+    };
+    for (auto& m : dummyHooks) {
+        void* tgt = reinterpret_cast<void*>(game_addresses::Address(m.address));
+        if (!tgt || MH_CreateHook(tgt, m.hk, m.orig) != MH_OK) Log("%s: not hooked", m.name);
+    }
+    if (o_DummySlotVisual && o_DummySlotMask) {
+        g_dummyVisualCall = DummyVisualThunk();
+        g_dummyMaskCall = reinterpret_cast<void*>(game_addresses::Address(AddressId::DummySlotMask));
+        if (!g_dummyVisualCall) Log("dummy: thunk not found");
+    }
 #ifndef SLOTMOG_RELEASE
     empty_slots::SetLog(&Log);
 #endif
     if (!empty_slots::InstallDyes()) { Log("dyes: hook setup failed"); MH_RemoveHook(MH_ALL_HOOKS); return false; }
-    if (!empty_slots::Install({ &FindEmptySlotLooks, &GetCampMode, &HeldTwoHanded, &SelectedWeaponSet, &MakeFixedString, &ItemTemplates, &ItemType, &TwoHandedType, &CrossmogItem })) {
+    if (!empty_slots::Install({ &FindEmptySlotLooks, &GetCampMode, &HeldTwoHanded, &SelectedWeaponSet, &MakeFixedString, &ItemTemplates, &ItemType, &TwoHandedType, &CrossmogItem, &AfterEquipmentWalk })) {
         Log("empty slots: hook setup failed");
         MH_RemoveHook(MH_ALL_HOOKS);
         return false;

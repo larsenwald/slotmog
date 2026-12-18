@@ -31,6 +31,8 @@ struct Callbacks
     bool (*twoHandedType)(const uint64_t type[2]); // a type that always takes both hands
     // item with another type's look: owner, slot and its real flags
     bool (*crossmogItem)(const void* equipable, uint64_t* character, uint8_t* slot, uint32_t* weaponFlags);
+    // runs after every IterateEquipment call, gets the same callback
+    void (*afterEquipmentWalk)(void** world, uint64_t* character, void** functor);
 };
 
 bool Install(const Callbacks& callbacks);
