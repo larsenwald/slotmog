@@ -1,0 +1,4 @@
+0.9.0-beta
+- looks per slot, empty slots, hide, dyes
+- controller
+- co-op

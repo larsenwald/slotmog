@@ -33,6 +33,7 @@
 namespace {
 using AddressId = game_addresses::Id;
 
+#define SLOTMOG_VERSION "0.9.0-beta"
 #ifdef SLOTMOG_RELEASE
 #define SLOTMOG_FLAVOR "release"
 #else
@@ -2038,7 +2039,7 @@ bool Start() {   // false = stay off
         L"a");   // dev appends
 #endif
     g_base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
-    Log("---- Slotmog %s loaded, base %p", SLOTMOG_FLAVOR, (void*)g_base);
+    Log("---- Slotmog %s (%s) loaded, base %p", SLOTMOG_VERSION, SLOTMOG_FLAVOR, (void*)g_base);
     if (!game_addresses::Resolve(g_base, &Log)) {
         Log("missing addresses, not starting");
         return false;
