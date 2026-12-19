@@ -39,6 +39,7 @@ bool Install(const Callbacks& callbacks);
 void SetLog(void (*log)(const char*, ...));
 void* BuildWorld(void* out, void** world, void* input, void* resources, void* fallback, void* callbacks,
                  void* (*original)(void*, void*, void*, void*, void*, void*));
+bool ShieldTemplate(void* itemTemplate);
 void AddPaperdollLook(void* request, uint8_t slot, void* params);
 
 // Dyes. Colours come from the item's Dye component (ResolveItemDye). A look should show the dye of the item

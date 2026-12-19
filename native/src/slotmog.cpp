@@ -293,6 +293,7 @@ struct CarriedItem {
     std::string name;
     bool weapon = false;
     uint32_t weaponFlags = 0;
+    bool shield = false;
     empty_slots::Dye dye{};
     bool dyed = false;
 };
@@ -454,6 +455,7 @@ void FillCarried(CarriedItem& c) {
                 g_names[item] = c.name;
             }
             c.templateId = GlobalTemplateId(item, RealTemplateId(item));
+            c.shield = c.slot == 4 || (c.slot == 3 && empty_slots::ShieldTemplate(FindTemplate(c.templateId)));   // only shields are off hand only
             if (auto dye = static_cast<uint64_t*>(GetComponentByTid(g_world, item, g_tidDye, 0x10)); dye && (dye[0] || dye[1])) {
                 c.dye = { dye[0], dye[1] };
                 c.dyed = true;
@@ -1392,7 +1394,7 @@ bool PickerAllowed(uint64_t chr, int slot, uint64_t item, const char* uuid) {
     CarriedItem c;
     empty_slots::Dye dye;
     bool ok = mode == picker::ModeDye ? item && DyeOfItemSEH(item, dye) :
-        PickedItemSEH(item, uuid, c) && !LookIdOf(c).empty() && ui::Fits(slot, { c.slot, {}, c.name, c.weapon, c.weaponFlags }, g_pickCache.worn);
+        PickedItemSEH(item, uuid, c) && !LookIdOf(c).empty() && ui::Fits(slot, { c.slot, {}, c.name, c.weapon, c.weaponFlags, c.shield }, g_pickCache.worn);
     g_pickCache.items[k] = ok;
     return ok;
 }
@@ -2073,7 +2075,7 @@ void BuildModel(uint64_t chr, ui::Model& m) {   // needs g_mx
     for (auto& c : items) {
         std::string look = LookIdOf(c);
         if (look.empty() || !seenLook.insert(look).second) continue;
-        m.cands.push_back({ c.slot, look, c.dyed ? c.name + " (dyed)" : c.name, c.weapon, c.weaponFlags });
+        m.cands.push_back({ c.slot, look, c.dyed ? c.name + " (dyed)" : c.name, c.weapon, c.weaponFlags, c.shield });
     }
 }
 
@@ -2185,7 +2187,7 @@ void __fastcall hk_ReloadProc(uint8_t* system, void** worldRef) {
             Log("client world %p", *worldRef);
             g_world = *worldRef;
             g_netWorldChanged = true;
-            g_applied.clear(); g_seen.clear(); g_names.clear();
+            g_applied.clear(); g_seen.clear(); g_names.clear(); g_lookStatuses.clear();
             g_preview = {}; g_pickCache = {};
             g_menuTarget = {}; g_emptyMenuTarget = {};
             g_reload.clear(); g_pdSlots.clear(); g_blank.clear(); g_drawn.clear();

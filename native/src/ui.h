@@ -8,7 +8,7 @@
 namespace ui {
 
 struct Slot { int slot = -1; std::string item; std::string look; bool hasItem = false; bool hasLook = false; bool canHide = false; bool hidden = false; };
-struct Candidate { int slot = -1; std::string guid; std::string name; bool weapon = false; uint32_t weaponFlags = 0; };
+struct Candidate { int slot = -1; std::string guid; std::string name; bool weapon = false; uint32_t weaponFlags = 0; bool shield = false; };
 struct Model {
     bool open = false;          // inventory open
     uint64_t chr = 0;

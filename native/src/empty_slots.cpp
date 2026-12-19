@@ -426,11 +426,12 @@ void PutWorldRequest(void* map, uint8_t slot, VisualRequest& request)
 }
 
 void SubmitWorldRequest(void* out, void* input, void* resources, uint64_t character, void* slots, VisualRequest& request,
-                        uint8_t slot)
-{
+                        uint8_t slot, uint64_t item = NullItem)
+{ // item the model belongs to, can be null
     auto resource = Field<uint32_t>(resources, 0);
     Game<SetFixedString>(AddressId::AssignFixedString)(&Field<uint32_t>(&request, 0x18), &resource);
     Field<uint64_t>(&request, 0x20) = character;
+    Field<uint64_t>(&request, 0x48) = item;
     Field<uint16_t>(&request, 0x50) = 0x1d;
     uint8_t& visualFlags = Field<uint8_t>(&request, 0x53);
     visualFlags = (visualFlags & 0xe5) | 2;
@@ -504,9 +505,9 @@ void AddWorldLooks(void* out, void* world, void* input, void* resources, const W
             hideOtherSet = true;
         }
     }
-    auto submit = [&](VisualRequest& request, uint8_t slot)
+    auto submit = [&](VisualRequest& request, uint8_t slot, uint64_t item = NullItem)
     {
-        SubmitWorldRequest(out, input, resources, character, slots, request, slot);
+        SubmitWorldRequest(out, input, resources, character, slots, request, slot, item);
     };
     if (hideOtherSet)
     {
@@ -524,10 +525,14 @@ void AddWorldLooks(void* out, void* world, void* input, void* resources, const W
     for (uint8_t slot = 0; slot < SlotCount; ++slot)
     {
         void* itemTemplate = looks.templates[slot];
-        if (!itemTemplate || HasItem(world, character, slot))
+        if (!itemTemplate)
             continue;
         auto item = static_cast<uint64_t*>(MapValue<uint8_t>(slots, slot));
         if (item && IsValid(*item))
+            continue;
+        // Put away shield that looks like a weapon goes on that weapon's sheath bone. The game skips it otherwise.
+        const bool putAwayShield = slot == 4 && !IsShield(itemTemplate) && RealShieldIn(world, character, slot);
+        if (!putAwayShield && HasItem(world, character, slot))
             continue;
         if (!Game<SlotVisible>(AddressId::IsEquipmentVisible)(camp, slot, context.bodyFlags))
             continue;
@@ -548,8 +553,11 @@ void AddWorldLooks(void* out, void* world, void* input, void* resources, const W
                                ? FillWeaponVisual(&request, itemTemplate, slot) && SetWeaponSockets(&request, itemTemplate, slot, 0)
                                : FillVisuals(&request, itemTemplate, &Field<uint64_t>(context.characterTemplate, 0x2d0), slot,
                                              looks.dyed[slot] ? &looks.dyes[slot] : nullptr);
+        uint64_t shield = NullItem; // the shield's own model, so its status effects (a glow, a dip) play on it
+        if (putAwayShield)
+            Game<FindEquipment>(AddressId::FindEquippedItem)(&shield, world, &character, slot, false);
         if (built)
-            submit(request, slot);
+            submit(request, slot, shield);
         else if (IsWeaponSlot(slot))
             DEV_LOG("empty slot %u: no request built", slot);
         Game<void (*)(void*)>(AddressId::DestroyVisualRequest)(&request);
@@ -855,6 +863,11 @@ void PaperdollHeadStep(void* request, void* world, uint64_t character, void* ite
         Game<void (*)(void*, void*)>(AddressId::GameFree)(Game<void* (*)()>(AddressId::GameAllocator)(), held.data);
     }
     DEV_LOG("empty helmet look (paperdoll): head step %u", mode);
+}
+
+bool ShieldTemplate(void* itemTemplate)
+{
+    return itemTemplate && IsShield(itemTemplate);
 }
 
 void AddPaperdollLook(void* request, uint8_t slot, void* params)

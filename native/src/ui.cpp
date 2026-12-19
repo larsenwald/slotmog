@@ -33,8 +33,8 @@ bool Fits(int slot, Candidate const& c, bool slotHasItem) {
     constexpr uint32_t TwoHanded = 0x400;
     bool twoHanded = c.weapon && (c.weaponFlags & TwoHanded);
     switch (slot) {
-    case 3: return c.weapon;
-    case 4: return !twoHanded && (c.weapon || slotHasItem);
+    case 3: return c.weapon && !c.shield;   // some modded shields have weapon stats
+    case 4: return !twoHanded && ((c.weapon && !c.shield) || slotHasItem);
     case 6: return c.weapon && !twoHanded;
     default: return true;
     }
