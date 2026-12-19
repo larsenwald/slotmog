@@ -1665,6 +1665,59 @@ void CompsSEH(uint64_t h) {
     } __except (EXCEPTION_EXECUTE_HANDLER) { Log("comps: exception"); }
 }
 
+// dev: "sndlog". vtable 19 SetSwitch(group, state, object), 75 PostEventById(object, id, ...),
+// 76 PostEventByName(object, name, ...)
+bool g_sndLog = false;
+using SndSwitch_t = bool(__fastcall*)(void*, const char*, const char*, uint64_t);
+using SndPost_t = bool(__fastcall*)(void*, uint64_t, uint64_t, float, bool, void*);
+SndSwitch_t o_SndSwitch = nullptr;
+SndPost_t o_SndPostId = nullptr, o_SndPostName = nullptr;
+const char* CallerText(void* ret) { static thread_local char t[32]; snprintf(t, sizeof t, "%llx", (unsigned long long)((uintptr_t)ret - g_base + 0x140000000)); return t; }
+bool __fastcall hk_SndSwitch(void* m, const char* group, const char* state, uint64_t obj) {
+    bool r = o_SndSwitch(m, group, state, obj);
+    if (g_sndLog && group && !strcmp(group, "Weapon_Type")) {
+        void* st[16]; const int n = RtlCaptureStackBackTrace(1, 16, st, nullptr); std::string t;
+        for (int i = 0; i < n; ++i) { t += ' '; t += CallerText(st[i]); }
+        Log("SND stack%s", t.c_str());
+    }
+    if (g_sndLog) Log("SND switch %llx %s = %s (%d) from %s", obj, group ? group : "?", state ? state : "?", r, CallerText(_ReturnAddress()));
+    return r;
+}
+bool __fastcall hk_SndPostId(void* m, uint64_t obj, uint64_t id, float seek, bool e, void* cbk) {
+    bool r = o_SndPostId(m, obj, id, seek, e, cbk);
+    if (g_sndLog) Log("SND post  %llx id %u (%d) from %s", obj, (uint32_t)id, r, CallerText(_ReturnAddress()));
+    return r;
+}
+bool __fastcall hk_SndPostName(void* m, uint64_t obj, uint64_t name, float seek, bool e, void* cbk) {
+    bool r = o_SndPostName(m, obj, name, seek, e, cbk);
+    if (g_sndLog) Log("SND post  %llx %s (%d) from %s", obj, name ? (const char*)name : "?", r, CallerText(_ReturnAddress()));
+    return r;
+}
+// PostEvent(id, object, ...). hardcoded, dev only
+using SndCore_t = uint32_t(__fastcall*)(uint32_t, uint64_t, uint32_t, void*, void*, void*, uint32_t);
+SndCore_t o_SndCore = nullptr;
+uint32_t __fastcall hk_SndCore(uint32_t id, uint64_t obj, uint32_t flags, void* a, void* b, void* c, uint32_t d) {
+    uint32_t r = o_SndCore(id, obj, flags, a, b, c, d);
+    if (g_sndLog) Log("SND event %llx id %u -> %u", obj, id, r);
+    return r;
+}
+void SndLogSEH() {
+    __try {
+        if (!o_SndSwitch) {
+            auto mgr = *At<uint8_t**>(AddressId::ResourceManagerPtr);
+            auto vt = **reinterpret_cast<void****>(mgr + 0x88);
+            Log("SND vtable %p", (void*)((uintptr_t)vt - g_base + 0x140000000));
+            MH_CreateHook(vt[19], (void*)&hk_SndSwitch, (void**)&o_SndSwitch);
+            MH_CreateHook((void*)(g_base + 0x442bbc0), (void*)&hk_SndCore, (void**)&o_SndCore);
+            MH_CreateHook(vt[75], (void*)&hk_SndPostId, (void**)&o_SndPostId);
+            MH_CreateHook(vt[76], (void*)&hk_SndPostName, (void**)&o_SndPostName);
+            MH_EnableHook(MH_ALL_HOOKS);
+        }
+        g_sndLog = !g_sndLog;
+        Log("SND log %s", g_sndLog ? "on" : "off");
+    } __except (EXCEPTION_EXECUTE_HANDLER) { Log("sndlog: exception"); }
+}
+
 // dev: load a save by folder name, same thing -loadSaveGame does. hardcoded for 4.1.1.7854485
 // doesn't check the mod list so no Mod Verification popup
 bool __fastcall hk_SaveModsMatch(void*, uint16_t) { return true; }
@@ -2248,6 +2301,7 @@ void __fastcall hk_ReloadProc(uint8_t* system, void** worldRef) {
             else if (c.op == "resn") ResDumpSEH(slot >= 0 ? (uint32_t)slot : 0, MakeFixedString(guid));
             else if (c.op == "res") ResDumpSEH(slot >= 0 ? (uint32_t)slot : 0, guid[0] ? (uint32_t)strtoul(guid, nullptr, 16) : empty_slots::devLastVisual);
             else if (c.op == "inv") InvDump(c.h);
+            else if (c.op == "sndlog") SndLogSEH();
             else if (c.op == "loadsave" && guid[0]) LoadSaveSEH(guid);
             else if (c.op == "picker") {
                 char uuid[37];
