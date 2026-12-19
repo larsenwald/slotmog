@@ -1463,6 +1463,10 @@ bool PickerAllowed(uint64_t chr, int slot, uint64_t item, const char* uuid) {
     empty_slots::Dye dye;
     bool ok = mode == picker::ModeDye ? item && DyeOfItemSEH(item, dye) :
         PickedItemSEH(item, uuid, c) && !LookIdOf(c).empty() && ui::Fits(slot, { c.slot, {}, c.name, c.weapon, c.weaponFlags, c.shield }, g_pickCache.worn);
+#ifndef SLOTMOG_RELEASE
+    if (c.shield || slot == 4) Log("TRACE pick slot %d: %s shield=%d weapon=%d fits=%d asWeaponShield=%d", slot, c.name.c_str(), c.shield, c.weapon, ui::Fits(slot, { c.slot, {}, c.name, c.weapon, c.weaponFlags, c.shield }, g_pickCache.worn),
+        ui::Fits(slot, { 3, {}, c.name, true, c.weaponFlags, empty_slots::ShieldTemplate(FindTemplate(c.templateId)) }, g_pickCache.worn));
+#endif
     g_pickCache.items[k] = ok;
     return ok;
 }
