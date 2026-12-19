@@ -690,19 +690,12 @@ const uint32_t* FamilyOf(const uint64_t type[2], bool twoHandedFamily = false)
 // 2H stance families. These only have a stance when the off hand is empty
 bool TwoHandedFamily(uint32_t family)
 {
+    if (!cb.keptString || !family || family == 0xFFFFFFFF)
+        return false;
+    static const char* const names[] = {"Sword2H", "Polearm2H", "Generic2H", "Staff2H", "Spear2H", "Bow2H", "Crossbow2H"};
     static uint32_t families[7]{};
-    static bool ready = false;
-    if (!ready)
-    {
-        if (!cb.fixedString)
-            return false;
-        const char* names[] = {"Sword2H", "Polearm2H", "Generic2H", "Staff2H", "Spear2H", "Bow2H", "Crossbow2H"};
-        for (int i = 0; i < 7; ++i)
-            families[i] = cb.fixedString(names[i]);
-        ready = true;
-    }
-    for (uint32_t f : families)
-        if (f == family && f != 0xFFFFFFFF)
+    for (int i = 0; i < 7; ++i)
+        if (cb.keptString(families[i], names[i]) == family)
             return true;
     return false;
 }

@@ -19,6 +19,7 @@
 #include <set>
 #include <utility>
 #include <intrin.h>
+#include <tlhelp32.h>
 #include "MinHook.h"
 #include "game_addresses.h"
 #include "empty_slots.h"
@@ -218,6 +219,16 @@ const char* FsString(uint32_t id, uint32_t* hash = nullptr) {
     return reinterpret_cast<const char*>(e + 0x18);
 }
 
+bool ReadsSEH(uint32_t id, const char* text) {
+    __try { const char* t = FsString(id); return t && !std::strcmp(t, text); } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+// string table gets rebuilt when the mod list changes, so old ids can point at garbage. check the text
+uint32_t KeptString(uint32_t& id, const char* text) {
+    if (!id || id == 0xFFFFFFFF || !ReadsSEH(id, text)) id = MakeFixedString(text);
+    return id;
+}
+
 // TranslatedString -> text, current language then fallback
 std::string Translate(uint32_t handle) {
     uint32_t hash;
@@ -361,6 +372,7 @@ bool ReadPtrSEH(const void* p, const uint8_t*& v) { __try { v = *static_cast<con
 std::unordered_map<uint32_t, empty_slots::Dye> g_gameDyes;   // dye item -> preset
 const uint8_t* g_comboManager = nullptr;
 uint32_t g_comboCount = 0;
+ULONGLONG g_comboSearch = 0;
 void LoadGameDyes() {   // needs g_mx. cheap if nothing changed
     static bool told = false;
     const uint8_t* stats = nullptr;
@@ -370,10 +382,10 @@ void LoadGameDyes() {   // needs g_mx. cheap if nothing changed
     }
     uint32_t count = 0;
     if (g_comboManager && ReadU32SEH(g_comboManager + 0x14, count) && count == g_comboCount) return;
-    static ULONGLONG lastSearch = 0;   // don't redo a failed search for every single cell
+    // don't redo a failed search for every single cell
     const ULONGLONG now = GetTickCount64();
-    if (lastSearch && now - lastSearch < 5000) return;
-    lastSearch = now;
+    if (g_comboSearch && now - g_comboSearch < 5000) return;
+    g_comboSearch = now;
     static DyeRecipe recipes[4096];
     LARGE_INTEGER t0, t1, f; QueryPerformanceCounter(&t0);
     for (size_t off = 0x100; off < 0x800; off += 8) {
@@ -891,7 +903,7 @@ const uint32_t* LookWeightClass(Look const& look) {
     void* object = (*reinterpret_cast<ByName**>(manager))[5](manager, static_cast<uint8_t*>(look.tmpl) + OFF_TemplateStats);
     if (!object) return nullptr;
     static uint32_t name = 0;
-    if (!name) name = MakeFixedString("Weight");
+    KeptString(name, "Weight");
     const float kg = At<float(__fastcall*)(void*, const uint32_t*)>(AddressId::ReadStatFloat)(object, &name);
     const int grams = static_cast<int>(kg * 1000 + 0.5f);
     return grams > 0 ? At<const uint32_t*(__fastcall*)(const int*, void*)>(AddressId::WeightClass)(&grams, stats) : nullptr;
@@ -1148,9 +1160,6 @@ bool __fastcall hk_ItemHasDye(void* world, uint64_t* item) {
     return o_ItemHasDye(world, item);
 }
 
-#ifndef SLOTMOG_RELEASE
-const char* FsStringSEH(uint32_t id);
-#endif
 bool FindLookTemplateSEH(Look& l) {
     __try { l.tmpl = FindTemplate(l.id); return l.tmpl != nullptr; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
@@ -1159,22 +1168,8 @@ bool ResolveLookSEH(Look& l) {
     unsigned long long lo = 0, hi = 0;
     l.dyed = tmpl.size() < l.guid.size() && sscanf(l.guid.c_str() + tmpl.size() + 1, "%16llx%16llx", &lo, &hi) == 2 && (lo || hi);
     l.dye = { lo, hi };
-    auto found = g_templateIds.find(tmpl);
-    l.id = found == g_templateIds.end() ? MakeFixedString(tmpl.c_str()) : found->second;
+    l.id = KeptString(g_templateIds[tmpl], tmpl.c_str());
     if (l.id == 0xFFFFFFFF) return false;
-    if (found == g_templateIds.end()) { g_templateIds.emplace(tmpl, l.id); return FindLookTemplateSEH(l); }
-    if (FindLookTemplateSEH(l)) return true;
-    // string table gets rebuilt when the mod list changes, so old ids can point at garbage. check the text
-    const uint32_t kept = l.id;
-#ifndef SLOTMOG_RELEASE
-    { const char* t = FsStringSEH(kept); Log("look %s: kept id %08x reads %s", tmpl.c_str(), kept, t ? t : "(nothing)"); }
-#endif
-    l.id = MakeFixedString(tmpl.c_str());
-#ifndef SLOTMOG_RELEASE
-    Log("look %s: fresh id %08x", tmpl.c_str(), l.id);
-#endif
-    if (l.id == 0xFFFFFFFF) return false;
-    g_templateIds[tmpl] = l.id;
     return FindLookTemplateSEH(l);
 }
 
@@ -2313,6 +2308,7 @@ void __fastcall hk_ReloadProc(uint8_t* system, void** worldRef) {
             g_world = *worldRef;
             g_netWorldChanged = true;
             g_applied.clear(); g_seen.clear(); g_names.clear(); g_lookStatuses.clear(); g_lookLabels.clear();
+            g_comboManager = nullptr; g_comboSearch = 0;   // mod list might be different
             g_preview = {}; g_pickCache = {};
             g_menuTarget = {}; g_emptyMenuTarget = {};
             g_reload.clear(); g_pdSlots.clear(); g_blank.clear(); g_drawn.clear();
@@ -2441,6 +2437,31 @@ void WaitForGameStartup() {
 void LoadReloadState();
 #endif
 
+// for bug reports: game build and other mods' dlls
+void LogSurroundings() {
+    wchar_t exe[MAX_PATH] = {};
+    if (!GetModuleFileNameW(nullptr, exe, MAX_PATH)) return;
+    auto nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(g_base + reinterpret_cast<const IMAGE_DOS_HEADER*>(g_base)->e_lfanew);
+    std::wstring bin(exe);
+    const size_t cut = bin.find_last_of(L'\\');
+    Log("game: %ls, build %08lx", bin.c_str() + (cut == std::wstring::npos ? 0 : cut + 1), nt->FileHeader.TimeDateStamp);
+    if (cut == std::wstring::npos) return;
+    bin.resize(cut + 1);
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
+    if (snap == INVALID_HANDLE_VALUE) return;
+    MODULEENTRY32W m{ sizeof m };
+    std::string others;
+    for (BOOL ok = Module32FirstW(snap, &m); ok; ok = Module32NextW(snap, &m)) {
+        if (_wcsnicmp(m.szExePath, bin.c_str(), bin.size()) || !_wcsicmp(m.szExePath, exe)) continue;
+        char name[256] = {};
+        WideCharToMultiByte(CP_UTF8, 0, m.szExePath + bin.size(), -1, name, sizeof name - 1, nullptr, nullptr);
+        others += others.empty() ? "" : ", ";
+        others += name;
+    }
+    CloseHandle(snap);
+    Log("DLLs from the game's folder: %s", others.empty() ? "none" : others.c_str());
+}
+
 bool Start() {   // false = stay off
     wchar_t buf[MAX_PATH];
     GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
@@ -2466,6 +2487,7 @@ bool Start() {   // false = stay off
     Log("dye items: %s", g_tidData ? "found" : "not found");
     Log("dyes: %s", g_tidDye ? "found" : "not found");
     WaitForGameStartup();
+    LogSurroundings();
     if (MH_Initialize() != MH_OK) { Log("MH_Initialize failed"); return false; }
     struct { AddressId address; void* hk; void** orig; const char* name; } hooks[] = {
         { RVA_SlotMaskCallback, (void*)&hk_SlotMaskCallback, (void**)&o_SlotMaskCallback, "slot mask callback" },
@@ -2531,7 +2553,7 @@ bool Start() {   // false = stay off
         MH_CreateHook(reinterpret_cast<void*>(g_base + 0x17d7a50), (void*)&hk_SaveModsMatch, nullptr);
 #endif
     if (!empty_slots::InstallDyes()) { Log("dyes: hook setup failed"); MH_RemoveHook(MH_ALL_HOOKS); return false; }
-    if (!empty_slots::Install({ &FindEmptySlotLooks, &GetCampMode, &HeldTwoHanded, &SelectedWeaponSet, &MakeFixedString, &ItemTemplates, &ItemType, &TwoHandedType, &CrossmogItem, &AfterEquipmentWalk })) {
+    if (!empty_slots::Install({ &FindEmptySlotLooks, &GetCampMode, &HeldTwoHanded, &SelectedWeaponSet, &KeptString, &ItemTemplates, &ItemType, &TwoHandedType, &CrossmogItem, &AfterEquipmentWalk })) {
         Log("empty slots: hook setup failed");
         MH_RemoveHook(MH_ALL_HOOKS);
         return false;

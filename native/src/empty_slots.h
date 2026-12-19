@@ -24,7 +24,7 @@ struct Callbacks
     uint8_t (*campMode)(void* world, uint64_t character);
     bool (*heldTwoHanded)(void* world, uint64_t item);         // the item is a weapon that takes both hands
     int (*selectedWeaponSet)(void* world, uint64_t character); // 0 melee, 1 ranged, -1 dunno
-    uint32_t (*fixedString)(const char* text);                 // a retained FixedString, 0xFFFFFFFF on failure
+    uint32_t (*keptString)(uint32_t& id, const char* text);    // string id, recreated if the string table was rebuilt
     void* (*itemTemplates)(uint64_t item, void** real);        // template shown + its
                                                                // own one. nullptr if the slot is hidden
     bool (*itemType)(void* world, uint64_t item, uint64_t type[2]);
