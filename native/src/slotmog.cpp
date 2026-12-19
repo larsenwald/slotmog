@@ -777,6 +777,103 @@ uint8_t __fastcall hk_ItemVisualKind(void* worldRef, uint64_t* item) {
     return o_ItemVisualKind(worldRef, item);
 }
 
+// effects
+//
+// weapon effects (Cacophony sparks etc) are permanent statuses from the template's StatusList. every model gets
+// registered with the item's status machine, which plays them. with a look on we skip drawing the item's own ones
+// and play the look's instead. anything from a dip/spell/bond is left alone
+constexpr size_t OFF_TemplateStatusList = 0x398;        // ItemTemplate: OverrideableProperty<Array<FixedString>> StatusList
+constexpr size_t OFF_MachineOwner = 0x118, OFF_MachineStatuses = 0x1e0;
+struct StatusArray { void** data; int capacity; int size; };
+using CollectStatusEffects_t = void(__fastcall*)(uint8_t* status, StatusArray* out);
+using AddEntityStatusEffects_t = void(__fastcall*)(StatusArray* statuses, void** call);
+using ReapplyStatusEffects_t = void(__fastcall*)(uint8_t* machine, uint64_t* entity);
+CollectStatusEffects_t o_CollectStatusEffects = nullptr;
+AddEntityStatusEffects_t o_AddEntityStatusEffects = nullptr;
+ReapplyStatusEffects_t o_ReapplyStatusEffects = nullptr;
+// real status objects made for the look so the game does the setup. not in any machine. never freed, effects
+// point at them
+std::map<std::pair<uint64_t, uint32_t>, uint8_t*> g_lookStatuses;   // (item, status id)
+
+bool ListsStatus(void* tmpl, uint32_t status) {
+    auto list = reinterpret_cast<StatusArray*>(static_cast<uint8_t*>(tmpl) + OFF_TemplateStatusList);
+    auto ids = reinterpret_cast<uint32_t*>(list->data);
+    for (int i = 0; ids && i < list->size; ++i) if (ids[i] == status) return true;
+    return false;
+}
+
+bool SilencedStatusLockedSEH(uint64_t item, uint32_t status) {
+    __try {
+        if (!LookForItem(item)) return false;
+        void* real = FindTemplate(RealTemplateId(item));
+        return real && ListsStatus(real, status);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+thread_local bool t_lookStatus = false;
+void __fastcall hk_CollectStatusEffects(uint8_t* status, StatusArray* out) {
+    if (!t_lookStatus) {
+        std::lock_guard<std::recursive_mutex> lk(g_mx);
+        if (!NoLooks() && SilencedStatusLockedSEH(*reinterpret_cast<uint64_t*>(status + 0x20), *reinterpret_cast<uint32_t*>(status + 0x50))) return;
+    }
+    o_CollectStatusEffects(status, out);
+}
+
+uint8_t* LookStatus(uint64_t item, uint32_t id) {
+    auto& status = g_lookStatuses[{ item, id }];
+    if (status) return status;
+    constexpr size_t Size = 0x400;   // the game's is 0x2c8
+    status = static_cast<uint8_t*>(_aligned_malloc(Size, 16));
+    if (!status) return nullptr;
+    memset(status, 0, Size);
+    At<void*(__fastcall*)(void*)>(AddressId::NewBoostStatus)(status);
+    *reinterpret_cast<uint64_t*>(status + 0x20) = item;
+    *reinterpret_cast<uint64_t*>(status + 0x28) = NullHandle;        // no real status has this
+    *reinterpret_cast<uint32_t*>(status + 0x50) = id;
+    (*reinterpret_cast<void(__fastcall***)(void*)>(status))[3](status);   // loads effect, material etc from stats
+    return status;
+}
+
+// call = { bool*, EntityHandle* entity, target*, bool* active, EntityStatusData* }, effect array comes first in the data
+void AddLookEffects(uint64_t item, void** call) {
+    Look const* look = LookForItem(item);
+    if (!look || !look->tmpl) return;
+    auto list = reinterpret_cast<StatusArray*>(static_cast<uint8_t*>(look->tmpl) + OFF_TemplateStatusList);
+    auto ids = reinterpret_cast<uint32_t*>(list->data);
+    auto effects = static_cast<StatusArray*>(call[4]);
+    for (int i = 0; ids && i < list->size; ++i) {
+        uint8_t* status = LookStatus(item, ids[i]);
+        if (!status) continue;
+        const int first = effects->size;
+        t_lookStatus = true;
+        o_CollectStatusEffects(status, effects);
+        t_lookStatus = false;
+        for (int e = first; e < effects->size; ++e)
+            (*reinterpret_cast<void(__fastcall***)(void*, void*, bool)>(effects->data[e]))[2](effects->data[e], call[2], *static_cast<bool*>(call[3]));
+#ifndef SLOTMOG_RELEASE
+        const char* name = FsString(ids[i]);
+        Log("effects: item %016llx entity %016llx plays the look's %s (%d)", item, *static_cast<uint64_t*>(call[1]), name ? name : "?", effects->size - first);
+#endif
+    }
+}
+void AddLookEffectsSEH(uint64_t item, void** call) {
+    __try { AddLookEffects(item, call); } __except (EXCEPTION_EXECUTE_HANDLER) { t_lookStatus = false; Log("effects: crashed (add)"); }
+}
+
+void __fastcall hk_AddEntityStatusEffects(StatusArray* statuses, void** call) {
+    o_AddEntityStatusEffects(statuses, call);
+    std::lock_guard<std::recursive_mutex> lk(g_mx);
+    if (NoLooks() || !g_world) return;
+    AddLookEffectsSEH(*reinterpret_cast<uint64_t*>(reinterpret_cast<uint8_t*>(statuses) - OFF_MachineStatuses + OFF_MachineOwner), call);
+}
+
+void __fastcall hk_ReapplyStatusEffects(uint8_t* machine, uint64_t* entity) {
+#ifndef SLOTMOG_RELEASE
+    Log("TRACE reapply effects: owner %016llx entity %016llx", *reinterpret_cast<uint64_t*>(machine + OFF_MachineOwner), *entity);
+#endif
+    o_ReapplyStatusEffects(machine, entity);
+}
+
 // item standing in for an empty slot on a dummy, see DummySlot
 struct DonorLook { uint64_t item = NullHandle; void* tmpl = nullptr; bool dyed = false; empty_slots::Dye dye{}; };
 thread_local DonorLook t_donor;
@@ -981,6 +1078,9 @@ bool __fastcall hk_ItemHasDye(void* world, uint64_t* item) {
     return o_ItemHasDye(world, item);
 }
 
+#ifndef SLOTMOG_RELEASE
+const char* FsStringSEH(uint32_t id);
+#endif
 bool FindLookTemplateSEH(Look& l) {
     __try { l.tmpl = FindTemplate(l.id); return l.tmpl != nullptr; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
@@ -992,7 +1092,19 @@ bool ResolveLookSEH(Look& l) {
     auto found = g_templateIds.find(tmpl);
     l.id = found == g_templateIds.end() ? MakeFixedString(tmpl.c_str()) : found->second;
     if (l.id == 0xFFFFFFFF) return false;
-    if (found == g_templateIds.end()) g_templateIds.emplace(tmpl, l.id);
+    if (found == g_templateIds.end()) { g_templateIds.emplace(tmpl, l.id); return FindLookTemplateSEH(l); }
+    if (FindLookTemplateSEH(l)) return true;
+    // string table gets rebuilt when the mod list changes, so old ids can point at garbage. check the text
+    const uint32_t kept = l.id;
+#ifndef SLOTMOG_RELEASE
+    { const char* t = FsStringSEH(kept); Log("look %s: kept id %08x reads %s", tmpl.c_str(), kept, t ? t : "(nothing)"); }
+#endif
+    l.id = MakeFixedString(tmpl.c_str());
+#ifndef SLOTMOG_RELEASE
+    Log("look %s: fresh id %08x", tmpl.c_str(), l.id);
+#endif
+    if (l.id == 0xFFFFFFFF) return false;
+    g_templateIds[tmpl] = l.id;
     return FindLookTemplateSEH(l);
 }
 
@@ -1549,6 +1661,28 @@ void CompsSEH(uint64_t h) {
         Log("comps %016llx: eclItem %p", h, At<GetComponent_t>(RVA_GetItemComponent)(g_world, h));
         Log("comps %016llx: gov %p owner %016llx slot %d uuid %016llx%016llx", h, GovTemplateId(h), k.first, k.second, u ? u[0] : 0, u ? u[1] : 0);
     } __except (EXCEPTION_EXECUTE_HANDLER) { Log("comps: exception"); }
+}
+
+// dev: load a save by folder name, same thing -loadSaveGame does. hardcoded for 4.1.1.7854485
+// doesn't check the mod list so no Mod Verification popup
+bool __fastcall hk_SaveModsMatch(void*, uint16_t) { return true; }
+void LoadSaveSEH(const char* name) {
+    __try {
+        auto mgr = *reinterpret_cast<uint8_t**>(g_base + 0x6008878);
+        if (!mgr) { Log("loadsave: no save manager"); return; }
+        auto cs = reinterpret_cast<CRITICAL_SECTION*>(mgr + 0x90);
+        struct { const char* text; uint64_t unused; uint32_t size, capacity; } str{ name, 0, (uint32_t)strlen(name), 0x7f };
+        void* key = &str;
+        EnterCriticalSection(cs);
+        const int index = reinterpret_cast<int (*)(void*, void**)>(g_base + 0x17d97c0)(mgr + 0x70, &key);
+        LeaveCriticalSection(cs);
+        if (index == -1 || (index & 0xffff) == 0xffff) { Log("loadsave: %s not listed", name); return; }
+        struct { uint32_t error; uint16_t state; uint16_t pad; } out{};
+        alignas(16) uint64_t callback[2]{};
+        reinterpret_cast<void (*)(void*, void*, uint16_t, uint64_t, uint64_t, void*, uint8_t)>(g_base + 0x17d6fe0)(
+            mgr, &out, (uint16_t)index, 0, 0, callback, 0);
+        Log("loadsave: %s is %d, error %u state %u", name, index, out.error, out.state);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { Log("loadsave: exception"); }
 }
 
 // dev commands, %LOCALAPPDATA%\Slotmog\dev_cmd.txt, deleted after reading
@@ -2112,6 +2246,7 @@ void __fastcall hk_ReloadProc(uint8_t* system, void** worldRef) {
             else if (c.op == "resn") ResDumpSEH(slot >= 0 ? (uint32_t)slot : 0, MakeFixedString(guid));
             else if (c.op == "res") ResDumpSEH(slot >= 0 ? (uint32_t)slot : 0, guid[0] ? (uint32_t)strtoul(guid, nullptr, 16) : empty_slots::devLastVisual);
             else if (c.op == "inv") InvDump(c.h);
+            else if (c.op == "loadsave" && guid[0]) LoadSaveSEH(guid);
             else if (c.op == "picker") {
                 char uuid[37];
                 if (!IsPanelSlot(slot) || !MayEdit(c.h) || !PickerCharacterUuid(c.h, uuid))
@@ -2238,8 +2373,23 @@ bool Start() {   // false = stay off
         g_dummyMaskCall = reinterpret_cast<void*>(game_addresses::Address(AddressId::DummySlotMask));
         if (!g_dummyVisualCall) Log("dummy: thunk not found");
     }
+    // optional, effects stay the real item's
+    struct { AddressId address; void* hk; void** orig; } effectHooks[] = {
+        { AddressId::CollectStatusEffects, (void*)&hk_CollectStatusEffects, (void**)&o_CollectStatusEffects },
+        { AddressId::AddEntityStatusEffects, (void*)&hk_AddEntityStatusEffects, (void**)&o_AddEntityStatusEffects },
+        { AddressId::ReapplyStatusEffects, (void*)&hk_ReapplyStatusEffects, (void**)&o_ReapplyStatusEffects },
+    };
+    bool effects = At<void*>(AddressId::NewBoostStatus) != nullptr;
+    for (auto& m : effectHooks) effects = effects && At<void*>(m.address);
+    for (auto& m : effectHooks) effects = effects && MH_CreateHook(At<void*>(m.address), m.hk, m.orig) == MH_OK;
+    if (!effects) {
+        for (auto& m : effectHooks) if (At<void*>(m.address)) MH_RemoveHook(At<void*>(m.address));
+        Log("effects: not hooked");
+    }
 #ifndef SLOTMOG_RELEASE
     empty_slots::SetLog(&Log);
+    if (!memcmp(reinterpret_cast<void*>(g_base + 0x17d7a50), "\x48\x89\x5C\x24\x10\x48\x89\x74\x24\x18\x48\x89\x7C\x24\x20\x55\x41\x54", 18))
+        MH_CreateHook(reinterpret_cast<void*>(g_base + 0x17d7a50), (void*)&hk_SaveModsMatch, nullptr);
 #endif
     if (!empty_slots::InstallDyes()) { Log("dyes: hook setup failed"); MH_RemoveHook(MH_ALL_HOOKS); return false; }
     if (!empty_slots::Install({ &FindEmptySlotLooks, &GetCampMode, &HeldTwoHanded, &SelectedWeaponSet, &MakeFixedString, &ItemTemplates, &ItemType, &TwoHandedType, &CrossmogItem, &AfterEquipmentWalk })) {
