@@ -789,10 +789,8 @@ constexpr size_t OFF_MachineOwner = 0x118, OFF_MachineStatuses = 0x1e0;
 struct StatusArray { void** data; int capacity; int size; };
 using CollectStatusEffects_t = void(__fastcall*)(uint8_t* status, StatusArray* out);
 using AddEntityStatusEffects_t = void(__fastcall*)(StatusArray* statuses, void** call);
-using ReapplyStatusEffects_t = void(__fastcall*)(uint8_t* machine, uint64_t* entity);
 CollectStatusEffects_t o_CollectStatusEffects = nullptr;
 AddEntityStatusEffects_t o_AddEntityStatusEffects = nullptr;
-ReapplyStatusEffects_t o_ReapplyStatusEffects = nullptr;
 // real status objects made for the look so the game does the setup. not in any machine. never freed, effects
 // point at them
 std::map<std::pair<uint64_t, uint32_t>, uint8_t*> g_lookStatuses;   // (item, status id)
@@ -869,11 +867,81 @@ void __fastcall hk_AddEntityStatusEffects(StatusArray* statuses, void** call) {
     AddLookEffectsSEH(*reinterpret_cast<uint64_t*>(reinterpret_cast<uint8_t*>(statuses) - OFF_MachineStatuses + OFF_MachineOwner), call);
 }
 
-void __fastcall hk_ReapplyStatusEffects(uint8_t* machine, uint64_t* entity) {
-#ifndef SLOTMOG_RELEASE
-    Log("TRACE reapply effects: owner %016llx entity %016llx", *reinterpret_cast<uint64_t*>(machine + OFF_MachineOwner), *entity);
-#endif
-    o_ReapplyStatusEffects(machine, entity);
+// sounds
+//
+// weapon sounds are picked by type, attack type, weight class and material. type comes from the look already, weight
+// from the real item, and not every combo exists. heavy crossbow as a bow = "heavy bow" = silent.
+// two places read these: the character's weapon weight, and the labels stored on the item
+constexpr size_t OFF_TemplateStats = 0x290;             // ItemTemplate: OverrideableProperty<FixedString> Stats
+constexpr size_t OFF_StatsObjects = 0xc0;               // stats entries by name
+constexpr size_t OFF_TypeSoundAttack = 0x4c, OFF_TypeSoundEquipment = 0x50;   // EquipmentType
+constexpr int LabelType = 2, LabelWeight = 4, LabelAttack = 5, LabelCount = 16;   // label component, u32s
+using WeaponWeightClassOf_t = const uint32_t*(__fastcall*)(void** world, uint64_t* item);
+using SoundLabelsOf_t = const uint32_t*(__fastcall*)(void* world, uint64_t item);
+WeaponWeightClassOf_t o_WeaponWeightClassOf = nullptr;
+SoundLabelsOf_t o_SoundLabelsOf = nullptr;
+struct ItemLabels { uint32_t v[LabelCount]; };
+std::unordered_map<uint64_t, ItemLabels> g_lookLabels;  // has to outlive the call
+
+// "Weapon_Heavy" etc. needs g_mx
+const uint32_t* LookWeightClass(Look const& look) {
+    auto stats = *At<uint8_t**>(AddressId::RPGStatsPtr);
+    auto manager = stats + OFF_StatsObjects;
+    using ByName = void*(__fastcall*)(void*, const void*);
+    void* object = (*reinterpret_cast<ByName**>(manager))[5](manager, static_cast<uint8_t*>(look.tmpl) + OFF_TemplateStats);
+    if (!object) return nullptr;
+    static uint32_t name = 0;
+    if (!name) name = MakeFixedString("Weight");
+    const float kg = At<float(__fastcall*)(void*, const uint32_t*)>(AddressId::ReadStatFloat)(object, &name);
+    const int grams = static_cast<int>(kg * 1000 + 0.5f);
+    return grams > 0 ? At<const uint32_t*(__fastcall*)(const int*, void*)>(AddressId::WeightClass)(&grams, stats) : nullptr;
+}
+
+Look const* WeaponLook(uint64_t item) {   // needs g_mx
+    if (NoLooks()) return nullptr;
+    Look const* look = LookForItem(item);
+    if (!look || !look->tmpl) return nullptr;
+    const int slot = EquippedAt(item).second;
+    return slot >= 3 && slot <= 6 ? look : nullptr;
+}
+
+const uint32_t* LookWeightSEH(uint64_t item) {
+    __try {
+        Look const* look = WeaponLook(item);
+        return look ? LookWeightClass(*look) : nullptr;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return nullptr; }
+}
+
+const uint32_t* LookLabelsSEH(uint64_t item, const uint32_t* own) {
+    __try {
+        Look const* look = WeaponLook(item);
+        if (!look) return nullptr;
+        auto type = At<const uint8_t*(__fastcall*)(const void*)>(AddressId::EquipmentTypeById)(static_cast<uint8_t*>(look->tmpl) + OFF_TemplateEquipmentType);
+        const uint32_t* weight = LookWeightClass(*look);
+        if (!type || !weight) return nullptr;
+        ItemLabels& l = g_lookLabels[item];
+        memcpy(l.v, own, sizeof l.v);
+        l.v[LabelType] = *reinterpret_cast<const uint32_t*>(type + OFF_TypeSoundEquipment);
+        l.v[LabelAttack] = *reinterpret_cast<const uint32_t*>(type + OFF_TypeSoundAttack);
+        l.v[LabelWeight] = *weight;
+        return l.v;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return nullptr; }
+}
+
+const uint32_t* __fastcall hk_WeaponWeightClassOf(void** world, uint64_t* item) {
+    {
+        std::lock_guard<std::recursive_mutex> lk(g_mx);
+        if (const uint32_t* w = LookWeightSEH(*item)) return w;
+    }
+    return o_WeaponWeightClassOf(world, item);
+}
+
+const uint32_t* __fastcall hk_SoundLabelsOf(void* world, uint64_t item) {
+    const uint32_t* own = o_SoundLabelsOf(world, item);
+    if (!own) return own;
+    std::lock_guard<std::recursive_mutex> lk(g_mx);
+    const uint32_t* look = LookLabelsSEH(item, own);
+    return look ? look : own;
 }
 
 // item standing in for an empty slot on a dummy, see DummySlot
@@ -2240,7 +2308,7 @@ void __fastcall hk_ReloadProc(uint8_t* system, void** worldRef) {
             Log("client world %p", *worldRef);
             g_world = *worldRef;
             g_netWorldChanged = true;
-            g_applied.clear(); g_seen.clear(); g_names.clear(); g_lookStatuses.clear();
+            g_applied.clear(); g_seen.clear(); g_names.clear(); g_lookStatuses.clear(); g_lookLabels.clear();
             g_preview = {}; g_pickCache = {};
             g_menuTarget = {}; g_emptyMenuTarget = {};
             g_reload.clear(); g_pdSlots.clear(); g_blank.clear(); g_drawn.clear();
@@ -2429,11 +2497,22 @@ bool Start() {   // false = stay off
         g_dummyMaskCall = reinterpret_cast<void*>(game_addresses::Address(AddressId::DummySlotMask));
         if (!g_dummyVisualCall) Log("dummy: thunk not found");
     }
+    // optional, ranged sounds can be off without these
+    struct { AddressId address; void* hk; void** orig; } soundHooks[] = {
+        { AddressId::WeaponWeightClassOf, (void*)&hk_WeaponWeightClassOf, (void**)&o_WeaponWeightClassOf },
+        { AddressId::SoundLabelsOf, (void*)&hk_SoundLabelsOf, (void**)&o_SoundLabelsOf },
+    };
+    bool sounds = At<void*>(AddressId::ReadStatFloat) && At<void*>(AddressId::RPGStatsPtr) && At<void*>(AddressId::WeightClass) && At<void*>(AddressId::EquipmentTypeById);
+    for (auto& m : soundHooks) sounds = sounds && At<void*>(m.address);
+    for (auto& m : soundHooks) sounds = sounds && MH_CreateHook(At<void*>(m.address), m.hk, m.orig) == MH_OK;
+    if (!sounds) {
+        for (auto& m : soundHooks) if (At<void*>(m.address)) MH_RemoveHook(At<void*>(m.address));
+        Log("sounds: not hooked");
+    }
     // optional, effects stay the real item's
     struct { AddressId address; void* hk; void** orig; } effectHooks[] = {
         { AddressId::CollectStatusEffects, (void*)&hk_CollectStatusEffects, (void**)&o_CollectStatusEffects },
         { AddressId::AddEntityStatusEffects, (void*)&hk_AddEntityStatusEffects, (void**)&o_AddEntityStatusEffects },
-        { AddressId::ReapplyStatusEffects, (void*)&hk_ReapplyStatusEffects, (void**)&o_ReapplyStatusEffects },
     };
     bool effects = At<void*>(AddressId::NewBoostStatus) != nullptr;
     for (auto& m : effectHooks) effects = effects && At<void*>(m.address);
