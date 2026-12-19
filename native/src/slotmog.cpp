@@ -413,6 +413,7 @@ bool DyeOfItem(uint64_t item, empty_slots::Dye& dye) {
 std::unordered_map<uint64_t, std::string> g_names;   // name cache
 
 uint32_t RealTemplateId(uint64_t item);
+uint32_t GlobalTemplateId(uint64_t item, uint32_t id);
 void FillCarried(CarriedItem& c);
 
 void CollectInventory(uint64_t holder, std::vector<CarriedItem>& out, int depth) {
@@ -452,13 +453,24 @@ void FillCarried(CarriedItem& c) {
                 if (auto dn = reinterpret_cast<uint32_t*>(GetComponentRaw(g_world, item, TID_DisplayName, 0x20))) c.name = Translate(dn[0]);
                 g_names[item] = c.name;
             }
-            c.templateId = RealTemplateId(item);
+            c.templateId = GlobalTemplateId(item, RealTemplateId(item));
             if (auto dye = static_cast<uint64_t*>(GetComponentByTid(g_world, item, g_tidDye, 0x10)); dye && (dye[0] || dye[1])) {
                 c.dye = { dye[0], dye[1] };
                 c.dyed = true;
             }
         }
     }
+}
+
+// hand placed items (Rosymorn weapons) have their own level template which isn't in the global bank. use the
+// parent, name is at ItemTemplate +0x14
+uint32_t GlobalTemplateId(uint64_t item, uint32_t id) {
+    if (id == 0xFFFFFFFF || FindTemplate(id)) return id;
+    auto ecl = reinterpret_cast<uint8_t*>(At<GetComponent_t>(RVA_GetItemComponent)(g_world, item));
+    auto tmpl = ecl ? *reinterpret_cast<uint8_t**>(ecl + 0x40) : nullptr;
+    if (!tmpl) return id;
+    const uint32_t parent = *reinterpret_cast<uint32_t*>(tmpl + 0x14);
+    return parent != 0xFFFFFFFF && FindTemplate(parent) ? parent : id;
 }
 
 // don't cache, handles get reused after a load
