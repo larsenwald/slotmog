@@ -2052,6 +2052,12 @@ void UpdateGuarded(uint8_t* manager)
 #ifndef SLOTMOG_NOESIS_PROBE
 void OnUpdateWidgets(uint8_t* manager)
 {
+    static bool first = true;
+    if (first)
+    {
+        first = false;
+        log("first UI frame");
+    }
     updateOriginal(manager);
     Update(manager);
 }

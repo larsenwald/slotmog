@@ -1,3 +1,10 @@
+0.9.1-beta
+- vulkan
+- weapon sounds and effects match the look
+- level up and mirror show your looks
+- fixed looks turning into something else after changing mods
+- fixed wrong player's characters after rejoining
+
 0.9.0-beta
 - looks per slot, empty slots, hide, dyes
 - controller

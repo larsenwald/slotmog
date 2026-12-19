@@ -34,7 +34,7 @@
 namespace {
 using AddressId = game_addresses::Id;
 
-#define SLOTMOG_VERSION "0.9.0-beta"
+#define SLOTMOG_VERSION "0.9.1-beta"
 #ifdef SLOTMOG_RELEASE
 #define SLOTMOG_FLAVOR "release"
 #else
@@ -2463,8 +2463,9 @@ void LogSurroundings() {
 }
 
 bool Start() {   // false = stay off
-    wchar_t buf[MAX_PATH];
-    GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
+    wchar_t buf[MAX_PATH] = {};
+    const DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
+    if (!length || length >= MAX_PATH) return false;
     g_dir = std::wstring(buf) + L"\\Slotmog";
     CreateDirectoryW(g_dir.c_str(), nullptr);
     g_log = _wfopen((g_dir + L"\\slotmog.log").c_str(), 
@@ -2570,8 +2571,11 @@ bool Start() {   // false = stay off
 #if defined(SLOTMOG_NOESIS_PROBE) && !defined(SLOTMOG_RELEASE)
     noesis_probe::Install(&Log);
 #endif
-    if (MH_EnableHook(MH_ALL_HOOKS) != MH_OK) {
+    Log("enabling hooks");
+    if (MH_EnableHook(MH_ALL_HOOKS) != MH_OK) {   // some might be on already, undo
+        MH_DisableHook(MH_ALL_HOOKS);
         save_looks::DisableSessionHook();
+        net_sync::Shutdown();
         Log("enable hooks failed");
         return false;
     }

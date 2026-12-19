@@ -35,7 +35,7 @@ struct Callbacks {
 };
 
 bool Install(Callbacks const &cb, std::wstring const &dir); // call before MH_EnableHook
-void Shutdown();                                            // dev unload only
+void Shutdown();                                            // dev unload or failed start
 
 // every frame on the game thread. rev = bump when the list changes, worldChanged = loaded a save or a new level
 void Tick(uint32_t rev, bool worldChanged);
