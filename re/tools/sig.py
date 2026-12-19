@@ -1,9 +1,11 @@
-# finds a unique pattern for a function. usage: sig.py name=0xVA ...
-import sys,re,capstone
+# Generate unique patterns for functions (dx11 VA), check them on bg3.exe (Vulkan) too. usage: sig.py name=0xVA ...
+import sys,re,pefile,capstone
 from bgdis import pe,base,data
+import os
+B=os.environ['BG3_VK']   # bg3.exe
 def text(p):
     s=[s for s in p.sections if s.Name.startswith(b'.text')][0]; return s.VirtualAddress,s.get_data()
-t0,c0=text(pe)
+t0,c0=text(pe); pv=pefile.PE(B,fast_load=True); t1,c1=text(pv)
 md=capstone.Cs(capstone.CS_ARCH_X86,capstone.CS_MODE_64); md.detail=True
 def mk(va,n):
     o=va-base-t0; out=[]
@@ -24,4 +26,5 @@ for a in sys.argv[1:]:
     for ln in (16,24,32,40,48,60,72,90,110,127):
         p=mk(v,ln); h=[m.start() for m in rx(p).finditer(c0)]
         if len(h)==1: break
-    print('SIG(%s, Direct, 0, 0x%08x, 0, "%s")'%(n,v-base,' '.join('??' if x is None else '%02X'%x for x in p)),len(h),'hits')
+    hv=[m.start()+t1 for m in rx(p).finditer(c1)]
+    print('SIG(%s, Direct, 0, 0x%08x, 2, "%s")'%(n,v-base,' '.join('??' if x is None else '%02X'%x for x in p)),'dx',len(h),'vk',len(hv),[hex(x) for x in hv[:3]])

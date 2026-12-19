@@ -110,6 +110,59 @@ bool Scan(Signature const& signature) {
 
 uintptr_t Address(Id id) { return addresses[static_cast<size_t>(id)]; }
 
+namespace {
+// These patterns are only unique in one build because the code around them is inlined all over. DX11 and Vulkan
+// differ exactly here so look them up by name.
+std::array<bool, count> byName{};
+
+int32_t Rel(const uint8_t* at) { int32_t d; std::memcpy(&d, at, 4); return d; }
+
+// Noesis lazy interface type:
+// mov rax,[type]; test rax,rax; jnz; lea r8,..; lea rdx,..; lea rcx,"<name>"; call; mov [type],rax
+uintptr_t NoesisInterfaceType(const char* name) {
+    const size_t n = std::strlen(name) + 1;
+    const uint8_t* str = nullptr;
+    for (size_t i = 1; i + n <= rdataSize && !str; ++i)
+        if (!rdata[i - 1] && std::memcmp(rdata + i, name, n) == 0) str = rdata + i;
+    if (!str) return 0;
+    uintptr_t found = 0;
+    for (size_t i = 0; i + 45 <= textSize; ++i) {
+        const uint8_t* c = text + i;
+        if (c[0] != 0x48 || c[1] != 0x8b || c[2] != 0x05 || c[7] != 0x48 || c[8] != 0x85 || c[9] != 0xc0 || c[10] != 0x75 ||
+            c[12] != 0x4c || c[13] != 0x8d || c[14] != 0x05 || c[19] != 0x48 || c[20] != 0x8d || c[21] != 0x15 ||
+            c[26] != 0x48 || c[27] != 0x8d || c[28] != 0x0d || c[33] != 0xe8 || c[38] != 0x48 || c[39] != 0x89 || c[40] != 0x05) continue;
+        if (reinterpret_cast<uintptr_t>(c + 33) + Rel(c + 29) != reinterpret_cast<uintptr_t>(str)) continue;
+        const uintptr_t type = reinterpret_cast<uintptr_t>(c + 7) + Rel(c + 3);
+        if (type != reinterpret_cast<uintptr_t>(c + 45) + Rel(c + 41)) continue;
+        if (found && found != type) return 0;   // ambiguous, don't use either
+        found = type;
+    }
+    return found;
+}
+
+uintptr_t ComponentTypeIdIn(uintptr_t equipable, const char* typeName);
+}
+
+template <class Patterns> void ResolveByName(Patterns& patterns, void (*log)(const char*, ...)) {
+    struct { Id id; const char* name; bool component; } const named[]{
+        { Id::NoesisICommandType, "ICommand", false },
+        { Id::TID_GameObjectVisual, "eoc::GameObjectVisualComponent", true },
+        { Id::TID_InventoryContainer, "eoc::inventory::ContainerComponent", true },
+        { Id::TID_InventoryOwner, "eoc::inventory::OwnerComponent", true },
+    };
+    const size_t equipable = static_cast<size_t>(Id::TID_Equipable);
+    for (auto const& e : named) {
+        const size_t i = static_cast<size_t>(e.id);
+        byName[i] = true;
+        if (patterns[i].matches == 1) continue;   // already got it from the pattern
+        const uintptr_t eq = patterns[equipable].matches == 1 ? patterns[equipable].result : 0;
+        const uintptr_t a = e.component ? (eq ? ComponentTypeIdIn(eq, e.name) : 0) : NoesisInterfaceType(e.name);
+        if (a) { patterns[i].matches = 1; patterns[i].result = a; }
+        else log("%s: not found by name either", e.name);
+    }
+}
+
+
 bool Resolve(uintptr_t imageBase, void (*log)(const char*, ...)) {
     if (!imageBase) return false;
     auto dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(imageBase);
@@ -169,6 +222,7 @@ bool Resolve(uintptr_t imageBase, void (*log)(const char*, ...)) {
     }
 
     bool ok = true;
+    ResolveByName(patterns, log);
     for (size_t i = 0; i < count; ++i) {
         if (!Scan(signatures[i])) continue;
         const auto& p = patterns[i];
@@ -178,7 +232,7 @@ bool Resolve(uintptr_t imageBase, void (*log)(const char*, ...)) {
             addresses[i] = 0;
             log("signature %s: %s", signatures[i].name,
                 p.matches == 0 ? "missing" : p.matches == 2 ? "ambiguous" : "target outside image");
-            if (Required(signatures[i])) ok = false;
+            if (Required(signatures[i]) || byName[i]) ok = false;
         }
     }
     QueryPerformanceCounter(&finish);
@@ -211,8 +265,10 @@ std::vector<Registration> Registrations(const char* typeName) {
         if ((text[i] != 0x48 && text[i] != 0x4c) || text[i + 1] != 0x8d || (text[i + 2] & 0xc7) != 0x05) continue;
         const uintptr_t target = reinterpret_cast<uintptr_t>(text + i + 7) + Disp(text + i + 3);
         if (target < lo || target > hi) continue;
+        // walk back to the int3 padding. has to be 16-aligned, 0xcc shows up inside instructions too
+        // (vulkan build)
         size_t f = i;
-        while (f > 0 && text[f - 1] != 0xcc && i - f < 0x400) --f;
+        while (f > 0 && !(text[f - 1] == 0xcc && (textRva + f) % 16 == 0) && i - f < 0x400) --f;
         functions.push_back(reinterpret_cast<uintptr_t>(text + f));
     }
     if (functions.empty()) return out;
@@ -233,8 +289,20 @@ std::vector<Registration> Registrations(const char* typeName) {
 }
 }
 
+namespace {
+// registry = whichever one Equipable is in. 0 if that's not exactly one
+uintptr_t ComponentTypeIdIn(uintptr_t equipable, const char* typeName) {
+    uintptr_t context = 0;
+    for (auto const& r : Registrations("eoc::EquipableComponent")) if (r.typeId == equipable) context = r.context;
+    if (!context) return 0;
+    uintptr_t found = 0;
+    int matches = 0;
+    for (auto const& r : Registrations(typeName)) if (r.context == context) { found = r.typeId; ++matches; }
+    return matches == 1 ? found : 0;
+}
+}
+
 uintptr_t ComponentTypeId(const char* typeName, void (*log)(const char*, ...)) {
-    // registry = whichever one Equipable is in. 0 if that's not exactly one
     const uintptr_t equipable = Address(Id::TID_Equipable);
     uintptr_t context = 0;
     for (auto const& r : Registrations("eoc::EquipableComponent")) if (r.typeId == equipable) context = r.context;
