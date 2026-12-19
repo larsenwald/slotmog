@@ -1566,10 +1566,53 @@ bool ShownOnScreen(void* v, void* top)
     return false;
 }
 
+void* mutedTooltip = nullptr; // retained, see MuteTooltip
 void ForgetHover()
 {
     hover = {};
+    mutedTooltip = nullptr;
 } // something crashed, don't touch the pointers
+
+// Hide the slot's tooltip while on a badge. It still opens and follows the mouse, just invisible, so it's right there
+// when you move off.
+
+void* SlotTooltip(void* icon)
+{
+    static int known = 0; // make sure it's the right property
+    if (!known)
+    {
+        void* dp = game_addresses::Address(Id::NoesisToolTipDP) ? DP(Id::NoesisToolTipDP) : nullptr;
+        known = dp && Read<uint32_t>(dp, 0x10) == At<uint32_t (*)(const char*)>(Id::NoesisSymbol)("ToolTip") ? 1 : -1;
+        if (known < 0)
+            log("picker: no tooltip property");
+    }
+    if (known < 0)
+        return nullptr;
+    void* v = Parent(icon);
+    for (int depth = 0; v && depth < 6; ++depth, v = Parent(v))
+    {
+        auto tip = static_cast<void**>(ValuePtr(v, Id::NoesisToolTipDP, 8));
+        if (tip && *tip)
+            return IsType(*tip, "ls.LSTooltip") ? *tip : nullptr;
+    }
+    return nullptr;
+}
+void MuteTooltip(void* tip)
+{
+    if (tip == mutedTooltip)
+        return;
+    if (mutedTooltip)
+    {
+        ClearAnimated(mutedTooltip, Id::NoesisVisibilityDP);
+        Release(mutedTooltip);
+    }
+    mutedTooltip = tip;
+    if (tip)
+    {
+        AddRef(tip);
+        SetAnimatedVisibility(tip, Visibility_Hidden);
+    }
+}
 
 void HideHover()
 {
@@ -1581,6 +1624,7 @@ void HideHover()
 
 void DropHover()
 {
+    MuteTooltip(nullptr);
     HideHover();
     if (hover.below && hover.isBelow)
         ClearAnimated(hover.below, Id::NoesisVisibilityDP);
@@ -1747,6 +1791,7 @@ void UpdateHover(uint8_t* manager)
             }
         }
     }
+    MuteTooltip(badge && !controller ? SlotTooltip(badge->icon) : nullptr);
     if (badge)
     {
         key = badge->icon;

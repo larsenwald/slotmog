@@ -145,3 +145,4 @@ SIG(NewBoostStatus, Direct, 0, 0x01bdb140, 2, "48 89 4C 24 08 53 48 83 EC 20 48 
 SIG(CollectStatusEffects, Direct, 0, 0x01bdc690, 2, "48 89 5C 24 18 55 56 57 41 54 41 55 41 56 41 57 48 83 EC 20 48 8B FA 4C 8B F1")
 SIG(AddEntityStatusEffects, Direct, 0, 0x01b6e050, 2, "48 89 5C 24 18 55 56 57 41 54 41 55 41 56 41 57 48 83 EC 70 0F 29 74 24 60 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 44 24 58 4C 8B FA 4C 8B E1 45 33 ED")
 SIG(ReapplyStatusEffects, Direct, 0, 0x01b6a850, 2, "40 55 57 41 54 41 57 48 81 EC B8 00 00 00 4C 8D 81 28 01 00 00")
+SIG(NoesisToolTipDP, Rip, 3, 0x05f79ca0, 2, "48 8D 15 ?? ?? ?? ?? 48 8B CB E8 ?? ?? ?? ?? 40 88 74 24 52")
