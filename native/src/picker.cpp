@@ -1685,6 +1685,58 @@ bool ToScreen(void* visual, NsPoint local, NsPoint& screen)
     return true;
 }
 
+// cursor is in window pixels, noesis in render pixels (1080p on a 4k screen)
+NsPoint ClientToView(HWND hwnd, void* widget, NsPoint client)
+{
+    static bool checked = false, usable = false;
+    if (!checked)
+    {
+        checked = true;
+        auto named = [](Id id, const char* name)
+        {
+            void* dp = game_addresses::Address(id) ? DP(id) : nullptr;
+            return dp && Read<uint32_t>(dp, 0x10) == At<uint32_t (*)(const char*)>(Id::NoesisSymbol)(name);
+        };
+        usable = named(Id::NoesisActualWidthDP, "ActualWidth") && named(Id::NoesisActualHeightDP, "ActualHeight");
+        if (!usable)
+            log("picker: no render size, using the window's");
+    }
+    RECT rc;
+    if (!usable || !GetClientRect(hwnd, &rc) || rc.right <= 0 || rc.bottom <= 0)
+        return client;
+    // RootVisual isn't a FrameworkElement and gives 0 so take the one below
+    void* top = nullptr;
+    float w = 0, h = 0;
+    void* v = widget;
+    for (int depth = 0; v && depth < 64; ++depth, v = Parent(v))
+    {
+        auto pw = static_cast<const float*>(ValuePtr(v, Id::NoesisActualWidthDP, 4));
+        auto ph = static_cast<const float*>(ValuePtr(v, Id::NoesisActualHeightDP, 4));
+        if (pw && ph && *pw > 0 && *ph > 0)
+        {
+            top = v;
+            w = *pw;
+            h = *ph;
+        }
+    }
+    NsPoint a, b;
+    if (!top || !ToScreen(top, {0, 0}, a) || !ToScreen(top, {w, h}, b))
+        return client;
+    const float vw = b.x - a.x, vh = b.y - a.y;
+    if (!(vw > 0) || !(vh > 0))
+        return client;
+    static long lastW = 0, lastH = 0, lastCw = 0, lastCh = 0;
+    if (lroundf(vw) != lastW || lroundf(vh) != lastH || rc.right != lastCw || rc.bottom != lastCh)
+    {
+        lastW = lroundf(vw);
+        lastH = lroundf(vh);
+        lastCw = rc.right;
+        lastCh = rc.bottom;
+        log("picker: UI renders at %ldx%ld, window client area %ldx%ld", lastW, lastH, lastCw, lastCh);
+    }
+    return {client.x * vw / rc.right, client.y * vh / rc.bottom};
+}
+
 // controller: badge on the focused slot
 const Badge* FocusedBadge(void* widget)
 {
@@ -1754,7 +1806,7 @@ void UpdateHover(uint8_t* manager)
         HWND hwnd = GameWindow();
         if (hwnd && GetCursorPos(&p) && WindowFromPoint(p) == hwnd && ScreenToClient(hwnd, &p))
         {
-            cursor = {static_cast<float>(p.x), static_cast<float>(p.y)};
+            cursor = ClientToView(hwnd, widget, {static_cast<float>(p.x), static_cast<float>(p.y)});
             haveCursor = true;
         }
     }
