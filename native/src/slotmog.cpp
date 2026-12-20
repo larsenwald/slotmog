@@ -229,6 +229,76 @@ uint32_t KeptString(uint32_t& id, const char* text) {
     return id;
 }
 
+#ifndef SLOTMOG_RELEASE
+// refcount from the entry header. id gets reused at 0
+int RefsSEH(uint32_t id) {
+    __try { const char* t = FsString(id); return t ? *reinterpret_cast<const int*>(t - 0x14) : -1; } __except (EXCEPTION_EXECUTE_HANDLER) { return -2; }
+}
+void TextSEH(uint32_t id, char (&out)[64]) {
+    __try { const char* t = FsString(id); strncpy_s(out, t ? t : "(none)", _TRUNCATE); } __except (EXCEPTION_EXECUTE_HANDLER) { strcpy_s(out, "(unreadable)"); }
+}
+void RefsDump(const char* guid) {   // "refs 0 0 <guid>" for a single one
+    if (guid[0]) KeptString(g_templateIds[guid], guid);
+    for (auto const& [text, id] : g_templateIds) {
+        char now[64]; TextSEH(id, now);
+        Log("refs %s id %08x count %d%s%s", text.c_str(), id, RefsSEH(id), text == now ? "" : " NOW READS ", text == now ? "" : now);
+    }
+    Log("refs end");
+}
+// is every template's id still a live guid?
+void TemplateCheckSEH() {
+    int total = 0, bad = 0;
+    __try {
+        auto gtm = *At<uint8_t**>(RVA_gGlobalTemplateManager);
+        for (int m = 0; m < 3; m++) {
+            auto map = gtm + 8;
+            if (m) { auto bank = *reinterpret_cast<uint8_t**>(gtm + 0x18 + 8 * m); if (!bank) continue; map = bank + 8; }
+            const uint32_t size = *reinterpret_cast<uint32_t*>(map);
+            auto table = *reinterpret_cast<uint8_t***>(map + 8);
+            for (uint32_t b = 0; table && b < size; b++)
+                for (uint8_t* n = table[b]; n; n = *reinterpret_cast<uint8_t**>(n)) {
+                    const uint32_t id = *reinterpret_cast<uint32_t*>(n + 8);
+                    const uint32_t own = *reinterpret_cast<uint32_t*>(*reinterpret_cast<uint8_t**>(n + 0x10) + 0x10);
+                    const char* t = FsString(id);
+                    const int count = t ? *reinterpret_cast<const int*>(t - 0x14) : -1;
+                    total++;
+                    if (count > 0 && strlen(t) == 36 && t[8] == '-') continue;
+                    if (bad++ < 60) Log("templates: map %d id %08x (own %08x) count %d reads %s", m, id, own, count, t ? t : "(none)");
+                }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { Log("templates: exception"); }
+    Log("templates: %d filed, %d under a dead or foreign id", total, bad);
+}
+void StringDumpSEH(FILE* f, long& n) {
+    auto gst = *At<uint8_t**>(RVA_gGlobalStringTable);
+    for (uint32_t sub = 0; sub < 11; sub++) {
+        uint8_t* s = gst + sub * 0x1200;
+        const uint32_t buckets = *reinterpret_cast<uint32_t*>(s + 0x10C0), entries = *reinterpret_cast<uint32_t*>(s + 0x1090);
+        const uint64_t size = *reinterpret_cast<uint64_t*>(s + 0x1088);
+        for (uint32_t b = 0; b < buckets; b++) {
+            __try {
+                uint8_t* base = (*reinterpret_cast<uint8_t***>(s + 0x1140))[b];
+                if (!base) continue;
+                for (uint32_t e = 0; e < entries; e++) {
+                    uint8_t* h = base + e * size;
+                    const int count = *reinterpret_cast<int*>(h + 4);
+                    const uint32_t len = *reinterpret_cast<uint32_t*>(h + 8);
+                    if (count <= 0 || count > 0x1000000 || len > size - 0x18) continue;
+                    fprintf(f, "%08x\t%d\t%.*s\n", sub | b << 4 | e << 20, count, (int)(len < 200 ? len : 200), reinterpret_cast<char*>(h + 0x18));
+                    n++;
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        }
+    }
+}
+void StringDump(const char* name) {
+    char path[512]; snprintf(path, sizeof path, "%s\\Slotmog\\strings_%s.tsv", getenv("LOCALAPPDATA"), name);
+    FILE* f = fopen(path, "wb"); long n = 0;
+    if (f) { StringDumpSEH(f, n); fclose(f); }
+    Log("strings: %ld written (%s)", n, name);
+}
+#endif
+
 // TranslatedString -> text, current language then fallback
 std::string Translate(uint32_t handle) {
     uint32_t hash;
@@ -663,8 +733,22 @@ Guid LookEquipmentType(Look const& look) {
     return *reinterpret_cast<Guid*>(static_cast<uint8_t*>(look.tmpl) + OFF_TemplateEquipmentType);
 }
 
+// strings are refcounted and the component drops a ref when the item unloads, so use the game's assign.
+// plain write = one lost ref per unload until the id turns into some other string. that was a fun one
+void SetTemplateId(uint32_t* field, uint32_t id) {
+    At<void (*)(uint32_t*, const uint32_t*)>(AddressId::AssignFixedString)(field, &id);
+}
+
+// keep a ref on the item's own template id. never released, one per template
+uint32_t HoldTemplateId(uint32_t id) {
+    const char* text = FsString(id);
+    if (!text) return id;
+    const std::string own = text;
+    return KeptString(g_templateIds[own], own.c_str());
+}
+
 void RestoreItem(uint64_t item, Applied const& a) {
-    if (uint32_t* rt = GovTemplateId(item)) { if (*rt == a.lookId) *rt = a.origId; }
+    if (uint32_t* rt = GovTemplateId(item)) { if (*rt == a.lookId) SetTemplateId(rt, a.origId); }
     if (a.lookType != Guid{}) if (Guid* t = EquipmentTypeOf(item)) { if (*t == a.lookType) *t = a.origType; }
     Log("item %016llx: own look restored (slot %d of %016llx)", item, a.key.second, a.key.first);
 }
@@ -673,8 +757,8 @@ void ApplyItem(uint64_t item, Look const& look, SlotKey key) {
     uint32_t* rt = GovTemplateId(item);
     if (!rt) return;
     auto it = g_applied.find(item);
-    uint32_t orig = it != g_applied.end() ? it->second.origId : *rt;
-    *rt = look.id;
+    uint32_t orig = it != g_applied.end() ? it->second.origId : HoldTemplateId(*rt);
+    SetTemplateId(rt, look.id);
     Applied a{ key, orig, look.id };
     if (it != g_applied.end()) a.origType = it->second.origType;
     Guid* type = EquipmentTypeOf(item);
@@ -2365,6 +2449,10 @@ void __fastcall hk_ReloadProc(uint8_t* system, void** worldRef) {
                 for (auto& [k, l] : g_slots) Log("look %016llx%016llx slot %d: %s (%s)", k.first.first, k.first.second, k.second, l.guid.c_str(), l.name.c_str());
                 Guid g; if (c.h && UuidOf(c.h, g)) Log("looks: %016llx is %016llx%016llx", c.h, g.first, g.second);
             }
+            else if (c.op == "refs") RefsDump(guid);
+            else if (c.op == "templates") TemplateCheckSEH();
+            else if (c.op == "strings" && guid[0]) StringDump(guid);
+            else if (c.op == "idtext") { const uint32_t id = (uint32_t)strtoul(guid, nullptr, 16); char now[64]; TextSEH(id, now); Log("idtext %08x count %d reads %s template %p", id, RefsSEH(id), now, FindTemplate(id)); }
             else if (c.op == "comps") CompsSEH(c.h);
             else if (c.op == "resn") ResDumpSEH(slot >= 0 ? (uint32_t)slot : 0, MakeFixedString(guid));
             else if (c.op == "res") ResDumpSEH(slot >= 0 ? (uint32_t)slot : 0, guid[0] ? (uint32_t)strtoul(guid, nullptr, 16) : empty_slots::devLastVisual);
