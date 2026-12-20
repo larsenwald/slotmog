@@ -330,26 +330,72 @@ struct StorageRef { void* storage; uint32_t entry; };
 using StorageIndex_t = uint16_t*(__fastcall*)(void* map, uint64_t handle);
 using ComponentFromStorage_t = void**(__fastcall*)(void* world, void** out, uint64_t handle, StorageRef* ref, uint16_t type, uint64_t size);
 
-// returns nullptr if it doesn't have the component. the game's one asserts
-void* GetComponentByTid(void* world, uint64_t h, uint16_t const* typeIdGlobal, size_t size) {
-    if (!typeIdGlobal || !world || (h >> 54) > 0x40 || h == NullHandle) return nullptr;
+// storage + {page, entry}. false if not stored
+bool StorageRefOf(void* world, uint64_t h, StorageRef& ref) {
+    if (!world || (h >> 54) > 0x40 || h == NullHandle) return false;
     auto sc = *reinterpret_cast<uint8_t**>(reinterpret_cast<uint8_t*>(world) + 0x210);
-    if (!sc) return nullptr;
+    if (!sc) return false;
     uint16_t* si = At<StorageIndex_t>(RVA_StorageIndexForHandle)(sc + 0x50, h);
-    if (!si) return nullptr;
+    if (!si) return false;
     auto storage = (*reinterpret_cast<uint8_t***>(sc))[*si];
     int nb = *reinterpret_cast<int*>(storage + 0x1c8);
-    if (!nb) return nullptr;
+    if (!nb) return false;
     int i = reinterpret_cast<int*>(*reinterpret_cast<uint8_t**>(storage + 0x1c0))[h % (uint64_t)nb];
     auto keys = *reinterpret_cast<uint64_t**>(storage + 0x1e0);
     auto next = *reinterpret_cast<int**>(storage + 0x1d0);
     while (i >= 0 && keys[i] != h) i = next[i];
-    if (i < 0) return nullptr;
-    StorageRef ref{ storage, reinterpret_cast<uint32_t*>(*reinterpret_cast<uint8_t**>(storage + 0x1f0))[i] };
+    if (i < 0) return false;
+    ref = { storage, reinterpret_cast<uint32_t*>(*reinterpret_cast<uint8_t**>(storage + 0x1f0))[i] };
+    return true;
+}
+
+// returns nullptr if it doesn't have the component. the game's one asserts
+void* GetComponentByTid(void* world, uint64_t h, uint16_t const* typeIdGlobal, size_t size) {
+    StorageRef ref;
+    if (!typeIdGlobal || !StorageRefOf(world, h, ref)) return nullptr;
     uint16_t type = *typeIdGlobal & 0x7fff;
     alignas(16) void* out[4] = {};   // writes 16 bytes!
     void** r = At<ComponentFromStorage_t>(RVA_ComponentFromStorage)(world, out, h, &ref, type, size);
     return r ? *r : nullptr;
+}
+
+// mark a component dirty. write lookup gives back the page's changed bits, then set ours
+bool MarkComponentChanged(void* world, uint64_t h, uint16_t const* typeIdGlobal, size_t size) {
+    StorageRef ref;
+    if (!typeIdGlobal || !StorageRefOf(world, h, ref) || !GetComponentByTid(world, h, typeIdGlobal, size)) return false;
+    alignas(16) void* out[4] = {};   // component, changed bits (null if untracked)
+    void** r = At<ComponentFromStorage_t>(AddressId::ComponentForWrite)(world, out, h, &ref, *typeIdGlobal & 0x7fff, size);
+    if (!r || !r[1]) return false;
+    const uint16_t entry = static_cast<uint16_t>(ref.entry >> 16);
+    auto bits = static_cast<volatile long long*>(r[1]) + (entry >> 6);
+    const long long bit = 1ll << (entry & 63);
+    if (!(*bits & bit)) _InterlockedOr64(bits, bit);
+    return true;
+}
+
+// characters to refresh through the game's equipment visual system. only swaps the slots that changed.
+// flagged at the start of its update so it lands the same frame. needs g_mx
+std::set<uint64_t> g_outfitRefresh;
+uint16_t* g_tidVisibility = nullptr;   // ecl::equipment::VisualsVisibilityStateComponent (size 0x48)
+
+// refresh after a look change, needs g_mx. goes through the game's update if possible, full reload if not
+// (the reload makes the character light flicker)
+void RefreshOutfit(uint64_t chr) {
+    if (g_tidVisibility) g_outfitRefresh.insert(chr);
+    else g_reload.insert(chr);
+}
+using EquipVisualsUpdate_t = void(__fastcall*)(void* system, void** ctx);
+EquipVisualsUpdate_t o_EquipVisualsUpdate = nullptr;
+void __fastcall hk_EquipVisualsUpdate(void* system, void** ctx) {
+    std::set<uint64_t> todo;
+    { std::lock_guard<std::recursive_mutex> lk(g_mx); todo.swap(g_outfitRefresh); }
+    for (uint64_t h : todo)
+        if (!MarkComponentChanged(ctx ? *ctx : nullptr, h, g_tidVisibility, 0x48))
+            Log("outfit refresh: %016llx could not be flagged", h);
+#ifndef SLOTMOG_RELEASE
+        else Log("outfit refresh: %016llx flagged (world %p, g_world %p)", h, ctx ? *ctx : nullptr, (void*)g_world);
+#endif
+    o_EquipVisualsUpdate(system, ctx);
 }
 
 void* GetComponentRaw(void* world, uint64_t h, AddressId typeId, size_t size) {
@@ -1288,6 +1334,7 @@ void RestoreLooks(save_looks::Records const& records, bool unloading) {
     g_seen.clear();
     g_names.clear();
     g_reload.clear();
+    g_outfitRefresh.clear();
     g_pdSlots.clear();
     g_blank.clear();
     g_drawn.clear();
@@ -1321,7 +1368,7 @@ void SetSlotLook(uint64_t chr, int slot, std::string const& guid, std::string co
     if (net_sync::IsRemoteClient()) net_sync::SendOp({ { g.first, g.second }, slot, net_sync::Op::Set, guid, name });
     Log("slot %d of %016llx: look %s", slot, chr, guid.c_str());
     SyncSlotNowSEH(chr, slot);
-    g_reload.insert(chr);
+    RefreshOutfit(chr);
     g_pdSlots[chr].push_back((uint8_t)slot);
 }
 
@@ -1333,7 +1380,7 @@ void ClearSlotLook(uint64_t chr, int slot) {
         if (net_sync::IsRemoteClient()) net_sync::SendOp({ { g.first, g.second }, slot, net_sync::Op::Clear, {}, {} });
     }
     SyncSlotNowSEH(chr, slot);
-    g_reload.insert(chr);
+    RefreshOutfit(chr);
     g_pdSlots[chr].push_back((uint8_t)slot);
 }
 
@@ -1345,7 +1392,7 @@ void SetSlotHidden(uint64_t chr, int slot, bool hide) {
     g_rev++;
     if (net_sync::IsRemoteClient()) net_sync::SendOp({ { g.first, g.second }, slot, hide ? net_sync::Op::Hide : net_sync::Op::Show, {}, {} });
     Log("slot %d of %016llx: %s", slot, chr, hide ? "hidden" : "shown");
-    g_reload.insert(chr);
+    RefreshOutfit(chr);
     g_pdSlots[chr].push_back((uint8_t)slot);
 }
 
@@ -1396,7 +1443,7 @@ bool SlotWorn(uint64_t chr, int slot) {
 
 void RefreshSlot(uint64_t chr, int slot) {
     SyncSlotNowSEH(chr, slot);
-    g_reload.insert(chr);
+    RefreshOutfit(chr);
     g_pdSlots[chr].push_back((uint8_t)slot);
 }
 
@@ -1661,7 +1708,7 @@ void RefreshChanged(std::map<LookKey, Look> const& oldSlots, std::set<LookKey> c
         auto it = live.find(k.first);
         if (it == live.end()) continue;   // not on screen, will be picked up when it's built
         SyncSlotNowSEH(it->second, k.second);
-        g_reload.insert(it->second);
+        RefreshOutfit(it->second);
         g_pdSlots[it->second].push_back((uint8_t)k.second);
     }
 }
@@ -2395,7 +2442,7 @@ void __fastcall hk_ReloadProc(uint8_t* system, void** worldRef) {
             g_comboManager = nullptr; g_comboSearch = 0;   // mod list might be different
             g_preview = {}; g_pickCache = {};
             g_menuTarget = {}; g_emptyMenuTarget = {};
-            g_reload.clear(); g_pdSlots.clear(); g_blank.clear(); g_drawn.clear();
+            g_reload.clear(); g_outfitRefresh.clear(); g_pdSlots.clear(); g_blank.clear(); g_drawn.clear();
             std::lock_guard<std::mutex> uiLock(ui::mx);
 #ifndef SLOTMOG_RELEASE
             ui::pickRequest = {};
@@ -2427,7 +2474,7 @@ void __fastcall hk_ReloadProc(uint8_t* system, void** worldRef) {
     std::vector<std::pair<LookKey, uint64_t>> blanked;
     {
         std::lock_guard<std::recursive_mutex> lk(g_mx);
-        if (g_queue.empty() && g_reload.empty()) return;
+        if (g_queue.empty() && g_reload.empty() && g_pdSlots.empty()) return;
 #ifndef SLOTMOG_RELEASE
         std::vector<Cmd> q;
         q.swap(g_queue);
@@ -2445,6 +2492,7 @@ void __fastcall hk_ReloadProc(uint8_t* system, void** worldRef) {
                 for (auto& k : live) { SyncSlotNowSEH(k.first, k.second); g_reload.insert(k.first); g_pdSlots[k.first].push_back((uint8_t)k.second); }
             }
             else if (c.op == "reload") g_reload.insert(c.h);
+            else if (c.op == "touch") { g_outfitRefresh.insert(c.h); Log("touch %016llx: queued", c.h); }   // dev
             else if (c.op == "looks") {
                 for (auto& [k, l] : g_slots) Log("look %016llx%016llx slot %d: %s (%s)", k.first.first, k.first.second, k.second, l.guid.c_str(), l.name.c_str());
                 Guid g; if (c.h && UuidOf(c.h, g)) Log("looks: %016llx is %016llx%016llx", c.h, g.first, g.second);
@@ -2573,6 +2621,8 @@ bool Start() {   // false = stay off
     else Log("party ownership: not found!! anyone can edit anyone");
     g_tidDye = reinterpret_cast<uint16_t*>(game_addresses::ComponentTypeId("eoc::item::DyeComponent", &Log));
     g_tidData = reinterpret_cast<uint16_t*>(game_addresses::ComponentTypeId("eoc::DataComponent", &Log));
+    g_tidVisibility = reinterpret_cast<uint16_t*>(game_addresses::ComponentTypeId("ecl::equipment::VisualsVisibilityStateComponent", &Log));
+    Log("outfit refresh: %s", g_tidVisibility ? "found" : "not found, using the full reload");
     Log("dye items: %s", g_tidData ? "found" : "not found");
     Log("dyes: %s", g_tidDye ? "found" : "not found");
     WaitForGameStartup();
@@ -2583,6 +2633,7 @@ bool Start() {   // false = stay off
         { RVA_EquipVisualBuild, (void*)&hk_EquipVisualBuild, (void**)&o_EquipVisualBuild, "paperdoll equipment visual builder" },
         { RVA_CharVisualBuild, (void*)&hk_CharVisualBuild, (void**)&o_CharVisualBuild, "character visual builder" },
         { RVA_ReloadVisualsProc, (void*)&hk_ReloadProc, (void**)&o_ReloadProc, "visual system reload" },
+        { AddressId::EquipVisualsUpdate, (void*)&hk_EquipVisualsUpdate, (void**)&o_EquipVisualsUpdate, "equipment visual update" },
         { RVA_MenuRowCreate, (void*)&hk_RowCreate, (void**)&o_RowCreate, "menu row create" },
         { RVA_MenuRowAdd, (void*)&hk_RowAdd, (void**)&o_RowAdd, "menu row add" },
         { RVA_MenuPopulate, (void*)&hk_MenuPopulate, (void**)&o_MenuPopulate, "menu populate" },
