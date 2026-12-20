@@ -1712,6 +1712,18 @@ const Badge* FocusedBadge(void* widget)
     return nullptr;
 }
 
+// mouse is over the pop-out
+bool MouseOverPopOut()
+{
+    if (!session.list || !session.header)
+        return false;
+    void* a = Parent(session.list);
+    for (int depth = 0; a && depth < 16 && !IsWithin(session.header, a); ++depth)
+        a = Parent(a);
+    auto over = a ? static_cast<const bool*>(ValuePtr(a, Id::NoesisIsMouseOverDP, 1)) : nullptr;
+    return over && *over;
+}
+
 void UpdateHover(uint8_t* manager)
 {
     bool controller = false;
@@ -1746,7 +1758,8 @@ void UpdateHover(uint8_t* manager)
             haveCursor = true;
         }
     }
-    if (session.active && session.shown)
+    const bool pickerUp = session.active && session.shown;
+    if (pickerUp)
     {
         if (session.hoveredCell && !session.hovered.empty())
         {
@@ -1771,14 +1784,17 @@ void UpdateHover(uint8_t* manager)
                 key = nullptr;
         }
     }
-    else if (controller)
+    if (controller)
     {
-        badge = FocusedBadge(widget);
-        if (badge && !ToScreen(BadgeElement(*badge), {kBadgeSizeC / 2, 0}, anchor))
-            badge = nullptr;
+        if (!pickerUp)
+        {
+            badge = FocusedBadge(widget);
+            if (badge && !ToScreen(BadgeElement(*badge), {kBadgeSizeC / 2, 0}, anchor))
+                badge = nullptr;
+        }
     }
-    else if (haveCursor)
-    {
+    else if (!key && haveCursor && !(pickerUp && MouseOverPopOut()))
+    { // badges still work with the picker open
         anchor = cursor;
         for (auto& b : badges)
         {
@@ -1811,8 +1827,8 @@ void UpdateHover(uint8_t* manager)
         hover.item = cellUuid;
         hover.since = now;
     }
-    if (now - hover.since < kHoverDwellMs)
-        return;
+    if (!(badge && !controller) && now - hover.since < kHoverDwellMs)
+        return; // no delay for badges
 
     if (hover.shown && badge && badge->state != SlotHidden && cb.lookName)
     {
