@@ -35,6 +35,9 @@ namespace {
 using AddressId = game_addresses::Id;
 
 #define SLOTMOG_VERSION "0.9.1-beta"
+#define SLOTMOG_WIDEN2(x) L##x
+#define SLOTMOG_WIDEN(x) SLOTMOG_WIDEN2(x)
+#define SLOTMOG_VERSION_W SLOTMOG_WIDEN(SLOTMOG_VERSION)
 #ifdef SLOTMOG_RELEASE
 #define SLOTMOG_FLAVOR "release"
 #else
@@ -2892,8 +2895,14 @@ bool Start() {   // false = stay off
 #endif
     g_base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
     Log("---- Slotmog %s (%s) loaded, base %p", SLOTMOG_VERSION, SLOTMOG_FLAVOR, (void*)g_base);
+#ifdef SLOTMOG_TEST_NOTICE
+    if (true) {   // to test the "not supported" path
+#else
     if (!game_addresses::Resolve(g_base, &Log)) {
+#endif
         Log("missing addresses, not starting");
+        WaitForGameStartup();
+        LogSurroundings();
         return false;
     }
     g_tidReservedFor = reinterpret_cast<uint16_t*>(game_addresses::ComponentTypeId("eoc::user::ReservedForComponent", &Log));
@@ -3034,13 +3043,21 @@ void Notice(const wchar_t* text) {
 }
 
 DWORD WINAPI Init(LPVOID) {
-    if (!Start()) {
+    // doesn't have to be a patch, could just be a build we've never seen. point at the log
+    const bool started = Start();   // sets g_dir
+    const std::wstring report = L"post your log on the Nexus page:\n" + g_dir + L"\\slotmog.log\n\n"
+                                L"(Slotmog " SLOTMOG_VERSION_W L")";
+    if (!started) {
         if (!g_dir.empty())
-            Notice(L"Slotmog doesn't work with this version of the game yet.\n\n"
-                   L"Your saves are fine and your looks come back after an update.");
+            Notice((L"Slotmog couldn't start, it doesn't know this version of the game. Your game "
+                    L"and saves are fine and your looks come back when it works again.\n\n"
+                    L"Usually this means there was a patch. "
+                    L"If there's no new Slotmog yet, " + report).c_str());
     } else if (!g_pickerInstalled)
-        Notice(L"Slotmog: Change Appearance isn't available on this version of Baldur's Gate 3 yet.\n\n"
-               L"Looks you already set still show, you just can't change them.");
+        Notice((L"Slotmog: Change Appearance isn't available in this copy of Baldur's Gate 3. The looks you already set "
+                L"still show.\n\n"
+                L"Usually this means there was a patch. "
+                L"If there's no new Slotmog yet, " + report).c_str());
     return 0;
 }
 
