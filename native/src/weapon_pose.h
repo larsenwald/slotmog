@@ -1,7 +1,13 @@
 #pragma once
-// which bone each weapon hangs from. no game calls in here so pose_check can run it over everything
+// which bone each weapon hangs from, 1H or 2H, and the stance. no game calls in here so pose_check can run it
+// over everything
 //
-// second try. decide for the pair, not per weapon
+// the game does this per weapon and from the real items, in like three different places. we decide once for the pair
+// based on what's shown and give everyone the same answer.
+//
+// same as the game would do for two real weapons that look like this, plus:
+//  - looks you couldn't actually hold are put away
+//  - never two on the same bone. use the type's other bone, or plain left/right for modded types without one
 #include <cstdint>
 
 namespace weapon_pose {
@@ -83,6 +89,22 @@ inline uint32_t BoneOf(Type const& t, Hand const& h) { return h.bone != NoString
 // scabbards, wrist crossbows. never in a hand
 inline bool WornOnBody(Type const& t) { return t.offDrawn != NoString && t.offDrawn == t.offStowed; }
 
+// find another bone that isn't `avoid`, the type's own ones first
+inline bool Rehang(Type const& t, Hand& h, uint32_t avoid, uint32_t plain, uint32_t plainOther) {
+    const bool drawn = h.args.drawn;
+    const Args tries[] = { h.args, { drawn, h.args.offHand, false, false }, { drawn, false, false, false }, { drawn, false, true, false },
+                           { drawn, true, false, false } };
+    for (Args const& a : tries) {
+        if (drawn && a.offHand != h.args.offHand) continue;   // don't swap hands while it's drawn
+        const uint32_t bone = SelectBone(t, a);
+        if (bone == NoString || bone == avoid) continue;
+        h.args = a;
+        return true;
+    }
+    h.bone = plain != avoid ? plain : plainOther;
+    return h.bone != NoString && h.bone != avoid;
+}
+
 inline Pose Decide(View view, Piece main, Piece off, bool raging, Bones const& bones) {
     Pose pose;
     if (view == View::World) {
@@ -116,7 +138,19 @@ inline Pose Decide(View view, Piece main, Piece off, bool raging, Bones const& b
     };
     pose.main.args = args(main, false, mainTaken);
     pose.off.args = args(off, true, offTaken);
-    if (looks && main.drawn && off.drawn && pose.main.shown && pose.off.shown && Holds2H(main)) pose.main.args.oneHanded = true;
+    if (looks) {
+        if (pose.off.shown && SelectBone(off.type, pose.off.args) == NoString)
+            Rehang(off.type, pose.off, NoString, off.drawn ? bones.leftHand : bones.leftStowed, NoString);
+        // 2H look on a 1H weapon with something in the off hand, hold it in one hand
+        const bool bothDrawn = pose.main.shown && pose.off.shown && main.drawn && off.drawn;
+        if (bothDrawn && !WornOnBody(off.type) &&
+            (Holds2H(main) || SelectBone(main.type, pose.main.args) == BoneOf(off.type, pose.off))) {
+            pose.main.args.oneHanded = true;
+            pose.main.args.alternative = false;
+        }
+        if (pose.main.shown && SelectBone(main.type, pose.main.args) == NoString)
+            Rehang(main.type, pose.main, NoString, main.drawn ? bones.rightHand : bones.rightStowed, NoString);
+    }
 
     // stance (0x141195530)
     const bool mainHeld = main.kind == Kind::Item || (pose.main.shown && main.drawn);

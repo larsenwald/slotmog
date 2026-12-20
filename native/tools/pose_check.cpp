@@ -137,6 +137,12 @@ int main(int argc, char** argv) {
                 // no 2H grip with an off hand weapon
                 const bool mh = ms && pose.main.args.drawn, oh = os && pose.off.args.drawn;
                 if (mh && oh && !body && mb == bones.leftHand) fail("main weapon in the left hand beside an off-hand one");
+                // look never held next to a 2H
+                if (v && drawn && ms && os && ((TwoHander(main) && oh && off.kind == Kind::Look) || (TwoHander(off) && off.kind == Kind::Look && oh && main.kind != Kind::None) ||
+                                               (TwoHander(main) && mh && main.kind == Kind::Look && off.kind == Kind::Item))) fail("look held beside a two-hander");
+                // look with both hands free is held
+                if (v && drawn && ((off.kind == Kind::Look && main.kind == Kind::None && !oh) || (main.kind == Kind::Look && off.kind == Kind::None && !mh)))
+                    fail("lone look not held");
                 // stance exists, not 2H next to an off hand
                 const bool mainStance = pose.mainFamily != NoString, offStance = pose.offFamily != NoString;
                 if ((mainStance || offStance) && !StanceExists(pose.mainFamily, pose.offFamily) && !(!mainStance && off.kind == Kind::Item && !off.worn))
