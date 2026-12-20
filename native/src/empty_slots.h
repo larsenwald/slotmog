@@ -55,6 +55,9 @@ bool InstallDyes();
 void* GameResource(uint32_t type, uint32_t id);
 // True if we found what's needed to recolour in place. Otherwise a recolour rebuilds the model.
 bool MaterialDefaultsReady();
+// Models on empty slots name the character as their item and get pulled out of the status model queue, so
+// they can have the look's effects without the character's. If false they don't get effects at all.
+extern bool lookModelsOwned;
 #ifndef SLOTMOG_RELEASE
 extern uint32_t devLastVisual; // dev
 #endif

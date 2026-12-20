@@ -154,3 +154,6 @@ SIG(WeaponWeightClassOf, Direct, 0, 0x01fc3ff0, 2, "48 89 5C 24 08 48 89 74 24 1
 SIG(SoundLabelsOf, Rip, 6, 0x01896180, 2, "48 89 44 24 50 E8 ?? ?? ?? ?? 48 85 C0 74")
 SIG(WeightClass, Direct, 0, 0x01fc3e90, 2, "40 57 48 83 EC 20 48 8B FA 48 85 C9 0F 84")
 SIG(EquipmentTypeById, Direct, 0, 0x00ecfb20, 2, "48 83 EC 28 4C 8B C9 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8B C8 48 85 C0")
+SIG(StatusModelQueue, Direct, 0, 0x01980e70, 2, "48 89 5C 24 18 55 56 57 41 54 41 55 41 56 41 57 48 8D 6C 24 B0 48 81 EC 50 01 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 45 40 48 8B F2 48 89 54 24 58 4C 8B E1 83 B9 54 01 00 00 00 0F 84")
+SIG(EntityAlive, Rip, 8, 0x040181e0, 2, "48 8B 8E 08 02 00 00 E8 ?? ?? ?? ?? 84 C0 74 ?? 41 B7 01 48 89 5C 24 30 4C 8D 44 24 30 48 8D 54 24 60 48 8B CE E8 ?? ?? ?? ??")
+SIG(StatusEffectTarget, Rip, 38, 0x01b6eaa0, 2, "48 8B 8E 08 02 00 00 E8 ?? ?? ?? ?? 84 C0 74 ?? 41 B7 01 48 89 5C 24 30 4C 8D 44 24 30 48 8D 54 24 60 48 8B CE E8 ?? ?? ?? ??")

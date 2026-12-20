@@ -252,7 +252,9 @@ int32_t Disp(const uint8_t* at) { int32_t d; std::memcpy(&d, at, 4); return d; }
 std::vector<Registration> Registrations(const char* typeName) {
     std::vector<Registration> out;
     if (!text || !rdata) return out;
-    const std::string key = std::string("GetTypeName<struct ") + typeName + ">(void)";
+    // some are declared as "class ", rest are structs
+    const bool named = std::strncmp(typeName, "class ", 6) == 0;
+    const std::string key = std::string("GetTypeName<") + (named ? "" : "struct ") + typeName + ">(void)";
     const uint8_t* hit = nullptr;
     for (size_t i = 0; i + key.size() <= rdataSize; ++i)
         if (rdata[i] == 'G' && std::memcmp(rdata + i, key.data(), key.size()) == 0) { hit = rdata + i; break; }

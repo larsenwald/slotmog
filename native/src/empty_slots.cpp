@@ -210,6 +210,7 @@ bool SetWeaponSockets(void* request, void* itemTemplate, uint8_t slot, uint8_t d
 #ifndef SLOTMOG_RELEASE
 uint32_t devLastVisual = 0xFFFFFFFF;
 #endif
+bool lookModelsOwned = false;
 namespace
 {
 
@@ -570,7 +571,7 @@ void AddWorldLooks(void* out, void* world, void* input, void* resources, const W
 
         if (slot == 0 && context.helmetBuilt)
         {
-            submit(const_cast<WorldContext&>(context).helmet, slot);
+            submit(const_cast<WorldContext&>(context).helmet, slot, lookModelsOwned ? character : NullItem);
             continue;
         }
         VisualRequest request;
@@ -580,11 +581,12 @@ void AddWorldLooks(void* out, void* world, void* input, void* resources, const W
                                      SetWeaponSockets(&request, itemTemplate, slot, 0, OtherHandBusy(world, character, looks, slot))
                                : FillVisuals(&request, itemTemplate, &Field<uint64_t>(context.characterTemplate, 0x2d0), slot,
                                              looks.dyed[slot] ? &looks.dyes[slot] : nullptr);
-        uint64_t shield = NullItem; // the shield's own model, so its status effects (a glow, a dip) play on it
+        // Item whose status effects play on the model. For empty slots that's the character, if lookModelsOwned.
+        uint64_t owner = lookModelsOwned ? character : NullItem;
         if (putAwayShield)
-            Game<FindEquipment>(AddressId::FindEquippedItem)(&shield, world, &character, slot, false);
+            Game<FindEquipment>(AddressId::FindEquippedItem)(&owner, world, &character, slot, false);
         if (built)
-            submit(request, slot, shield);
+            submit(request, slot, owner);
         else if (IsWeaponSlot(slot))
             DEV_LOG("empty slot %u: no request built", slot);
         Game<void (*)(void*)>(AddressId::DestroyVisualRequest)(&request);
@@ -946,9 +948,13 @@ void AddPaperdollLook(void* request, uint8_t slot, void* params)
         return;
     if (!IsWeaponSlot(slot))
     {
-        if (FillVisuals(request, itemTemplate, &Field<uint64_t>(params, 0x10), slot, looks.dyed[slot] ? &looks.dyes[slot] : nullptr) &&
-            slot == 0)
-            PaperdollHeadStep(request, world, character, itemTemplate, params);
+        if (FillVisuals(request, itemTemplate, &Field<uint64_t>(params, 0x10), slot, looks.dyed[slot] ? &looks.dyes[slot] : nullptr))
+        {
+            if (slot == 0)
+                PaperdollHeadStep(request, world, character, itemTemplate, params);
+            if (lookModelsOwned)
+                Field<uint64_t>(request, 0x48) = character;
+        }
         return;
     }
     // paperdoll only shows the selected set
@@ -968,8 +974,9 @@ void AddPaperdollLook(void* request, uint8_t slot, void* params)
         drawn = 0;
     if (slot == 4 && IsShield(itemTemplate))
         return; // put away shields don't go anywhere
-    if (FillWeaponVisual(request, itemTemplate, slot))
-        SetWeaponSockets(request, itemTemplate, slot, drawn, OtherHandBusy(world, character, looks, slot));
+    if (FillWeaponVisual(request, itemTemplate, slot) &&
+        SetWeaponSockets(request, itemTemplate, slot, drawn, OtherHandBusy(world, character, looks, slot)) && lookModelsOwned)
+        Field<uint64_t>(request, 0x48) = character; // see lookModelsOwned
 }
 
 DyeScope::DyeScope(const Dye* dye) : previousActive(dyeActive), previousSet(dyeSet), previous(dyeValue)

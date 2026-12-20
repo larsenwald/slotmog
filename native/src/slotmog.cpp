@@ -1015,6 +1015,155 @@ void __fastcall hk_AddEntityStatusEffects(StatusArray* statuses, void** call) {
     AddLookEffectsSEH(*reinterpret_cast<uint64_t*>(reinterpret_cast<uint8_t*>(statuses) - OFF_MachineStatuses + OFF_MachineOwner), call);
 }
 
+// effects for empty slots
+//
+// models get to the status machine through a queue: { op (0 add, 1 remove, 2 reapply), owner, model, two flags }.
+// ours name the character as owner (lookModelsOwned) so take them out here, otherwise your sword burns
+// whenever you do. then attach just the look's effects
+struct ModelQueueEntry { uint8_t op; uint8_t pad0[7]; uint64_t owner, model; uint8_t flag, active; uint8_t pad1[6]; };
+static_assert(sizeof(ModelQueueEntry) == 0x20);
+struct EffectTarget { uint64_t entity; void* world; uint8_t data[0x60]; bool valid; uint8_t pad[7]; };   // the game's (0x78)
+static_assert(offsetof(EffectTarget, valid) == 0x70);
+struct ModelEffects { uint64_t character = 0; uint8_t slot = 0; bool active = false; StatusArray effects{}; };
+constexpr size_t OFF_ModelQueue = 0x148, OFF_ModelQueueSize = 0x154, OFF_SystemWorld = 8;
+constexpr uint8_t ModelTaken = 3;   // unknown op, game skips it
+std::map<uint64_t, ModelEffects> g_modelEffects;   // by model, g_mx
+std::vector<StatusArray> g_spareEffectArrays;      // reuse these
+uint16_t* g_tidEquipmentVisuals = nullptr;          // ecl::EquipmentVisualsComponent (size 0x48)
+using StatusModelQueue_t = void(__fastcall*)(uint8_t* system, void* context);
+StatusModelQueue_t o_StatusModelQueue = nullptr;
+
+// paperdoll and mirror copies come through the same queue, their slots have their own copies of the models
+std::map<uint64_t, uint64_t> g_lookDummies;   // copy -> character, g_mx
+
+// which empty slot is this model a look for? holder = character or copy
+// { HashMap<u8 slot, EquipmentVisualSlot> at +8: keys +0x28 (count +0x34), values +0x38;
+// slot (0x88): item +0, models { data +8, size +0x14 } }
+bool LookModelSlotIn(void* world, uint64_t holder, uint64_t character, uint64_t model, uint8_t& slot) {
+    auto visuals = static_cast<uint8_t*>(GetComponentByTid(world, holder, g_tidEquipmentVisuals, 0x48));
+    if (!visuals) return false;
+    auto keys = *reinterpret_cast<uint8_t**>(visuals + 0x28);
+    auto values = *reinterpret_cast<uint8_t**>(visuals + 0x38);
+    const int count = *reinterpret_cast<int*>(visuals + 0x34);
+    for (int i = 0; keys && values && i < count && i < 64; ++i) {
+        uint8_t* entry = values + i * 0x88;
+        if (*reinterpret_cast<uint64_t*>(entry) != character) continue;
+        auto models = *reinterpret_cast<uint64_t**>(entry + 8);
+        for (int m = 0; models && m < *reinterpret_cast<int*>(entry + 0x14) && m < 16; ++m)
+            if (models[m] == model) { slot = keys[i]; return true; }
+    }
+    return false;
+}
+bool LookModelSlot(void* world, uint64_t character, uint64_t model, uint8_t& slot) {
+    if (LookModelSlotIn(world, character, character, model, slot)) return true;
+    for (auto const& [copy, of] : g_lookDummies)
+        if (of == character && LookModelSlotIn(world, copy, character, model, slot)) return true;
+    return false;
+}
+
+void BuildEffectTarget(void* world, uint64_t model, EffectTarget& target) {
+    memset(&target, 0, sizeof target);
+    target.entity = model;
+    target.world = world;
+    *reinterpret_cast<uint32_t*>(target.data + 0x50) = 0xFFFFFFFF;
+    uint64_t ref[2]{ model, reinterpret_cast<uint64_t>(world) };
+    void* entities = *reinterpret_cast<void**>(static_cast<uint8_t*>(world) + 0x208);
+    if (!At<bool(__fastcall*)(void*, uint64_t*)>(AddressId::EntityAlive)(entities, ref)) return;   // gone, only detach
+    alignas(16) uint8_t built[0x80]{};
+    uint64_t handle = model;
+    auto data = At<uint8_t*(__fastcall*)(void*, void*, uint64_t*)>(AddressId::StatusEffectTarget)(world, built, &handle);
+    memcpy(target.data, data, 0x54);
+    target.valid = true;
+}
+
+void DetachModelEffects(void* world, uint64_t model, ModelEffects& record) {
+    if (record.effects.size <= 0) return;
+    EffectTarget target;
+    BuildEffectTarget(world, model, target);
+    for (int e = 0; e < record.effects.size; ++e) {
+        void* effect = record.effects.data[e];
+        (*reinterpret_cast<void(__fastcall***)(void*, void*, bool)>(effect))[3](effect, &target, true);
+        (*reinterpret_cast<void(__fastcall***)(void*, int)>(effect))[0](effect, 1);
+    }
+    record.effects.size = 0;
+}
+
+void AttachModelEffects(void* world, uint64_t model, ModelEffects& record) {
+    empty_slots::Looks looks;
+    if (!FindEmptySlotLooks(world, record.character, looks) || record.slot >= empty_slots::SlotCount) return;
+    void* look = looks.templates[record.slot];
+    if (!look) return;
+    auto list = reinterpret_cast<StatusArray*>(static_cast<uint8_t*>(look) + OFF_TemplateStatusList);
+    auto ids = reinterpret_cast<uint32_t*>(list->data);
+    if (!ids || list->size <= 0) return;
+    EffectTarget target;
+    BuildEffectTarget(world, model, target);
+    for (int i = 0; i < list->size; ++i) {
+        uint8_t* status = LookStatus(record.character, ids[i]);
+        if (!status) continue;
+        const int first = record.effects.size;
+        t_lookStatus = true;
+        o_CollectStatusEffects(status, &record.effects);
+        t_lookStatus = false;
+        for (int e = first; e < record.effects.size; ++e)
+            (*reinterpret_cast<void(__fastcall***)(void*, void*, bool)>(record.effects.data[e]))[2](record.effects.data[e], &target, record.active);
+#ifndef SLOTMOG_RELEASE
+        const char* name = FsString(ids[i]);
+        Log("effects: empty slot %u of %016llx, model %016llx plays the look's %s (%d)", record.slot, record.character, model, name ? name : "?", record.effects.size - first);
+#endif
+    }
+}
+
+void TakeLookModels(uint8_t* system) {
+    auto entries = *reinterpret_cast<ModelQueueEntry**>(system + OFF_ModelQueue);
+    const int count = *reinterpret_cast<int*>(system + OFF_ModelQueueSize);
+    void* world = *reinterpret_cast<void**>(system + OFF_SystemWorld);
+    for (int i = 0; entries && world && i < count; ++i) {
+        ModelQueueEntry& entry = entries[i];
+        if (entry.op > 2 || entry.owner == entry.model || entry.owner == NullHandle) continue;
+        // if the visual is the same the game keeps the model when it goes from item to look, and the add comes BEFORE the
+        // remove. so check the entry names our character
+        if (GetComponentByTid(world, entry.model, g_tidEquipmentVisuals, 0x48)) {   // copy, not ours
+            if (entry.op == 1) g_lookDummies.erase(entry.model);
+            else g_lookDummies[entry.model] = entry.owner;
+            continue;
+        }
+        auto found = g_modelEffects.find(entry.model);
+        if (found != g_modelEffects.end() && found->second.character != entry.owner) continue;
+        uint8_t slot = 0;
+        if (found == g_modelEffects.end()) {
+            if (entry.op == 1 || !LookModelSlot(world, entry.owner, entry.model, slot)) continue;
+            ModelEffects record;
+            record.character = entry.owner;
+            record.slot = slot;
+            if (!g_spareEffectArrays.empty()) { record.effects = g_spareEffectArrays.back(); g_spareEffectArrays.pop_back(); }
+            found = g_modelEffects.emplace(entry.model, record).first;
+        }
+        ModelEffects& record = found->second;
+        DetachModelEffects(world, entry.model, record);
+        if (entry.op == 1) {
+            g_spareEffectArrays.push_back(record.effects);
+            g_modelEffects.erase(found);
+        } else {
+            if (entry.op == 0) record.active = entry.active;
+            AttachModelEffects(world, entry.model, record);
+        }
+        entry.op = ModelTaken;
+    }
+}
+void TakeLookModelsSEH(uint8_t* system) {
+    __try { TakeLookModels(system); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { t_lookStatus = false; Log("effects: crashed (empty slot)"); }
+}
+
+void __fastcall hk_StatusModelQueue(uint8_t* system, void* context) {
+    if (*reinterpret_cast<int*>(system + OFF_ModelQueueSize) > 0) {
+        std::lock_guard<std::recursive_mutex> lk(g_mx);
+        TakeLookModelsSEH(system);
+    }
+    o_StatusModelQueue(system, context);
+}
+
 // sounds
 //
 // weapon sounds are picked by type, attack type, weight class and material. type comes from the look already, weight
@@ -1935,6 +2084,22 @@ void InvDump(uint64_t chr) {
     for (auto& c : items) { auto t = FsString(c.templateId); Log("  %016llx slot %2d worn %2d wpn %d props %05x tmpl %s  %s", c.item, c.slot, c.wornIn, c.weapon, c.weaponFlags, t ? t : "?", c.name.c_str()); }
 }
 
+// dev: dump EquipmentVisuals
+void EquipmentVisualsSEH(uint64_t chr) {
+    __try {
+        auto visuals = static_cast<uint8_t*>(g_tidEquipmentVisuals ? GetComponentByTid(g_world, chr, g_tidEquipmentVisuals, 0x48) : nullptr);
+        if (!visuals) { Log("eqv %016llx: none", chr); return; }
+        auto keys = *reinterpret_cast<uint8_t**>(visuals + 0x28);
+        auto values = *reinterpret_cast<uint8_t**>(visuals + 0x38);
+        for (int i = 0; i < *reinterpret_cast<int*>(visuals + 0x34) && i < 64; ++i) {
+            uint8_t* e = values + i * 0x88;
+            auto models = *reinterpret_cast<uint64_t**>(e + 8);
+            const int n = *reinterpret_cast<int*>(e + 0x14);
+            Log("eqv %016llx: slot %u item %016llx models %d: %016llx %016llx", chr, keys[i], *reinterpret_cast<uint64_t*>(e), n, n > 0 ? models[0] : 0, n > 1 ? models[1] : 0);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { Log("eqv: exception"); }
+}
+
 void MemSEH(uint64_t addr, int n) {
     __try {
         auto q = reinterpret_cast<uint64_t*>(addr);
@@ -2552,6 +2717,7 @@ void __fastcall hk_ReloadProc(uint8_t* system, void** worldRef) {
             g_world = *worldRef;
             g_netWorldChanged = true;
             g_applied.clear(); g_seen.clear(); g_names.clear(); g_lookStatuses.clear(); g_lookLabels.clear();
+            g_modelEffects.clear(); g_spareEffectArrays.clear(); g_lookDummies.clear();   // belonged to the old world
             g_comboManager = nullptr; g_comboSearch = 0;   // mod list might be different
             g_preview = {}; g_pickCache = {};
             g_menuTarget = {}; g_emptyMenuTarget = {};
@@ -2619,6 +2785,7 @@ void __fastcall hk_ReloadProc(uint8_t* system, void** worldRef) {
             else if (c.op == "res") ResDumpSEH(slot >= 0 ? (uint32_t)slot : 0, guid[0] ? (uint32_t)strtoul(guid, nullptr, 16) : empty_slots::devLastVisual);
             else if (c.op == "inv") InvDump(c.h);
             else if (c.op == "sndlog") SndLogSEH();
+            else if (c.op == "eqv") EquipmentVisualsSEH(c.h);
             else if (c.op == "loadsave" && guid[0]) LoadSaveSEH(guid);
             else if (c.op == "picker") {
                 char uuid[37];
@@ -2800,6 +2967,12 @@ bool Start() {   // false = stay off
         for (auto& m : effectHooks) if (At<void*>(m.address)) MH_RemoveHook(At<void*>(m.address));
         Log("effects: not hooked");
     }
+    // optional, no effects on empty slots without it
+    g_tidEquipmentVisuals = reinterpret_cast<uint16_t*>(game_addresses::ComponentTypeId("class ecl::EquipmentVisualsComponent", &Log));
+    empty_slots::lookModelsOwned = effects && g_tidEquipmentVisuals && At<void*>(AddressId::EntityAlive) &&
+        At<void*>(AddressId::StatusEffectTarget) && At<void*>(AddressId::StatusModelQueue) &&
+        MH_CreateHook(At<void*>(AddressId::StatusModelQueue), (void*)&hk_StatusModelQueue, (void**)&o_StatusModelQueue) == MH_OK;
+    if (!empty_slots::lookModelsOwned) Log("effects: none on empty slots");
 #ifndef SLOTMOG_RELEASE
     empty_slots::SetLog(&Log);
     if (!memcmp(reinterpret_cast<void*>(g_base + 0x17d7a50), "\x48\x89\x5C\x24\x10\x48\x89\x74\x24\x18\x48\x89\x7C\x24\x20\x55\x41\x54", 18))
