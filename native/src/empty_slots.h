@@ -33,6 +33,9 @@ struct Callbacks
     bool (*crossmogItem)(const void* equipable, uint64_t* character, uint8_t* slot, uint32_t* weaponFlags);
     // runs after every IterateEquipment call, gets the same callback
     void (*afterEquipmentWalk)(void** world, uint64_t* character, void** functor);
+    // type and Weapon Properties of the look on an equipped weapon. false = no look
+    bool (*lookGrip)(uint64_t item, uint64_t type[2], uint32_t* weaponFlags);
+    uint32_t (*templateWeaponFlags)(void* itemTemplate); // ~0u if unknown
 };
 
 bool Install(const Callbacks& callbacks);
@@ -40,6 +43,9 @@ void SetLog(void (*log)(const char*, ...));
 void* BuildWorld(void* out, void** world, void* input, void* resources, void* fallback, void* callbacks,
                  void* (*original)(void*, void*, void*, void*, void*, void*));
 bool ShieldTemplate(void* itemTemplate);
+void* RootOf(void* itemTemplate); // or itself
+// 1 = 1H family is really a 2H one, 0 = no, -1 = unknown type
+int TypeTakesBothHands(const uint64_t type[2]);
 void AddPaperdollLook(void* request, uint8_t slot, void* params);
 
 // Dyes. Colours come from the item's Dye component (ResolveItemDye). A look should show the dye of the item

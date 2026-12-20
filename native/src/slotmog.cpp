@@ -690,7 +690,7 @@ bool FindEmptySlotLooks(void* world, uint64_t chr, empty_slots::Looks& looks) {
     return found;
 }
 
-// types that are always 2H (EquipmentTypes.lsx)
+// types that are always 2H. from the game's table, this list is only for when that fails
 Guid TypeGuid(const char* text) {   // string -> raw uuid
     auto hex = [&](int at, int n) { uint64_t v = 0; for (int i = 0; i < n; ++i) { char c = text[at + i];
         v = v * 16 + (c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10); } return v; };
@@ -700,6 +700,8 @@ Guid TypeGuid(const char* text) {   // string -> raw uuid
 }
 
 bool TwoHandedType(uint64_t const type[2]) {
+    const int known = empty_slots::TypeTakesBothHands(type);   // from the game's own type table (mods' types too)
+    if (known >= 0) return known == 1;
     static const Guid kTwoHanded[] = {
         TypeGuid("5e004b79-461d-4617-bb0f-eef0e0ae1232"), TypeGuid("62ff4f7c-0724-43fa-997b-ef0c486a5573"),   // Glaive, Greataxe
         TypeGuid("4df07ab5-44a3-421e-b4bc-598c49d6cfc8"), TypeGuid("8ac2eb82-8563-4657-8c4c-1507573978d7"),   // Greatclub, Greatsword
@@ -719,12 +721,16 @@ bool ItemType(void* world, uint64_t item, uint64_t type[2]) {
 }
 
 Guid* EquipmentTypeOf(uint64_t item);
+bool LookGripLockedSEH(uint64_t item, uint64_t type[2], uint32_t* flags);
 
+// weaponFlags = the look's Weapon Properties, or the real ones
 bool CrossmogItemLockedSEH(const void* equipable, uint64_t* character, uint8_t* slot, uint32_t* weaponFlags) {
     __try {
         for (auto const& [item, a] : g_applied) {
             if (a.lookType == Guid{} || EquipmentTypeOf(item) != equipable) continue;
             *character = a.key.first; *slot = static_cast<uint8_t>(a.key.second);
+            uint64_t type[2];
+            if (LookGripLockedSEH(item, type, weaponFlags)) return true;
             auto weapon = static_cast<uint8_t*>(GetComponentRaw(g_world, item, TID_Weapon, 0x50));
             *weaponFlags = weapon ? *reinterpret_cast<uint32_t*>(weapon + 0x30) : 0;
             return true;
@@ -1084,6 +1090,113 @@ const uint32_t* __fastcall hk_SoundLabelsOf(void* world, uint64_t item) {
     std::lock_guard<std::recursive_mutex> lk(g_mx);
     const uint32_t* look = LookLabelsSEH(item, own);
     return look ? look : own;
+}
+
+// grip
+//
+// 2H if Two-Handed, or Versatile with a free off hand. the game checks the real item, so a javelin look on a
+// quarterstaff got held like a spear. use the look's own stats entry instead.
+// same lookup as ReadStatFloat (ModifierListIndex -> attribute by name -> pool index)
+constexpr uint32_t WeaponTwoHanded = 0x400, WeaponVersatile = 0x800, WeaponGrip = WeaponTwoHanded | WeaponVersatile;
+constexpr uint32_t UnknownFlags = 0xFFFFFFFF;
+struct StatsLayout { size_t lists = 0, listIndex = 0, int64s = 0; bool ok = false; };
+StatsLayout g_statsLayout;
+bool g_statsLayoutChecked = false;
+
+bool StatInt64(void* object, uint32_t name, int64_t& out) {
+    StatsLayout const& l = g_statsLayout;
+    auto stats = *At<uint8_t**>(AddressId::RPGStatsPtr);
+    if (!stats || !object) return false;
+    using ByIndex = void*(__fastcall*)(void*, uint32_t);
+    using IndexOf = int(__fastcall*)(void*, const uint32_t*);
+    void* lists = stats + l.lists;
+    void* list = (*reinterpret_cast<ByIndex**>(lists))[3](lists, *reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(object) + l.listIndex));
+    if (!list) return false;
+    const int attribute = (*reinterpret_cast<IndexOf**>(list))[4](list, &name);
+    if (attribute < 0 || !(*reinterpret_cast<ByIndex**>(list))[3](list, static_cast<uint32_t>(attribute))) return false;
+    const int pooled = (*reinterpret_cast<int32_t**>(static_cast<uint8_t*>(object) + 8))[attribute];
+    auto pool = stats + l.int64s;
+    auto values = *reinterpret_cast<int64_t***>(pool);
+    if (pooled <= 0 || static_cast<uint32_t>(pooled) >= *reinterpret_cast<uint32_t*>(pool + 0xc) || !values[pooled]) return false;
+    out = *values[pooled];
+    return true;
+}
+
+void* StatsEntry(uint32_t const* name) {
+    auto stats = *At<uint8_t**>(AddressId::RPGStatsPtr);
+    if (!stats) return nullptr;
+    auto manager = stats + OFF_StatsObjects;
+    using ByName = void*(__fastcall*)(void*, const void*);
+    return (*reinterpret_cast<ByName**>(manager))[5](manager, name);
+}
+
+uint32_t EntryWeaponFlags(void* object) {
+    static uint32_t name = 0;
+    int64_t flags = 0;
+    return object && StatInt64(object, KeptString(name, "Weapon Properties"), flags) ? static_cast<uint32_t>(flags) : UnknownFlags;
+}
+
+// offsets are read out of ReadStatFloat. checked with a greatsword and a quarterstaff, if those are wrong leave grips alone
+void CheckStatsLayoutSEH() {
+    __try {
+        auto code = At<const uint8_t*>(AddressId::ReadStatFloat);
+        StatsLayout l;
+        bool lists = false, index = false, floats = false;
+        for (int i = 0; code && i < 0xC0; ++i) {
+            if (!lists && code[i] == 0x48 && code[i + 1] == 0x83 && code[i + 2] == 0xC1) { l.lists = code[i + 3]; lists = true; }
+            if (!index && code[i] == 0x8B && code[i + 1] == 0x97) { l.listIndex = *reinterpret_cast<const uint32_t*>(code + i + 2); index = true; }
+            if (!floats && code[i] == 0x48 && code[i + 1] == 0x8B && code[i + 2] == 0x80 && !memcmp(code + i + 7, "\xF3\x0F\x10\x04\x90", 5)) {
+                l.int64s = *reinterpret_cast<const uint32_t*>(code + i + 3) - 0x20; floats = true;
+            }
+        }
+        if (!lists || !index || !floats || l.listIndex > 0x400 || l.int64s > 0x1000) { Log("grip: stats not found"); return; }
+        g_statsLayout = l;
+        g_statsLayout.ok = true;
+        static uint32_t great = 0, staff = 0;
+        KeptString(great, "WPN_Greatsword");
+        KeptString(staff, "WPN_Quarterstaff");
+        const uint32_t g = EntryWeaponFlags(StatsEntry(&great));
+        const uint32_t s = EntryWeaponFlags(StatsEntry(&staff));
+        g_statsLayout.ok = g != UnknownFlags && s != UnknownFlags && (g & WeaponGrip) == WeaponTwoHanded && (s & WeaponGrip) == WeaponVersatile;
+        if (!g_statsLayout.ok) Log("grip: weapon properties look wrong (%08x %08x)", g, s);
+#ifndef SLOTMOG_RELEASE
+        else Log("grip: stats layout lists +%zx index +%zx int64s +%zx (greatsword %08x, quarterstaff %08x)", l.lists, l.listIndex, l.int64s, g, s);
+#endif
+    } __except (EXCEPTION_EXECUTE_HANDLER) { g_statsLayout.ok = false; Log("grip: crashed reading stats"); }
+}
+
+// own stats entry or the root's. needs g_mx
+uint32_t TemplateWeaponFlagsSEH(void* tmpl) {
+    __try {
+        if (!g_statsLayoutChecked) { g_statsLayoutChecked = true; if (At<void*>(AddressId::ReadStatFloat) && At<void*>(AddressId::RPGStatsPtr)) CheckStatsLayoutSEH(); }
+        if (!g_statsLayout.ok || !tmpl) return UnknownFlags;
+        void* entry = StatsEntry(reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(tmpl) + OFF_TemplateStats));
+        if (!entry) if (void* root = empty_slots::RootOf(tmpl)) entry = StatsEntry(reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(root) + OFF_TemplateStats));
+        return EntryWeaponFlags(entry);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return UnknownFlags; }
+}
+
+uint32_t TemplateWeaponFlags(void* tmpl) {
+    std::lock_guard<std::recursive_mutex> lk(g_mx);
+    return TemplateWeaponFlagsSEH(tmpl);
+}
+
+// look on an equipped weapon
+bool LookGripLockedSEH(uint64_t item, uint64_t type[2], uint32_t* flags) {
+    __try {
+        Look const* look = WeaponLook(item);
+        if (!look) return false;
+        const Guid t = LookEquipmentType(*look);
+        const uint32_t f = TemplateWeaponFlagsSEH(look->tmpl);
+        if (t == Guid{} || f == UnknownFlags) return false;
+        type[0] = t.first; type[1] = t.second; *flags = f;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+bool LookGrip(uint64_t item, uint64_t type[2], uint32_t* flags) {
+    std::lock_guard<std::recursive_mutex> lk(g_mx);
+    return g_world && LookGripLockedSEH(item, type, flags);
 }
 
 // item standing in for an empty slot on a dummy, see DummySlot
@@ -2693,7 +2806,7 @@ bool Start() {   // false = stay off
         MH_CreateHook(reinterpret_cast<void*>(g_base + 0x17d7a50), (void*)&hk_SaveModsMatch, nullptr);
 #endif
     if (!empty_slots::InstallDyes()) { Log("dyes: hook setup failed"); MH_RemoveHook(MH_ALL_HOOKS); return false; }
-    if (!empty_slots::Install({ &FindEmptySlotLooks, &GetCampMode, &HeldTwoHanded, &SelectedWeaponSet, &KeptString, &ItemTemplates, &ItemType, &TwoHandedType, &CrossmogItem, &AfterEquipmentWalk })) {
+    if (!empty_slots::Install({ &FindEmptySlotLooks, &GetCampMode, &HeldTwoHanded, &SelectedWeaponSet, &KeptString, &ItemTemplates, &ItemType, &TwoHandedType, &CrossmogItem, &AfterEquipmentWalk, &LookGrip, &TemplateWeaponFlags })) {
         Log("empty slots: hook setup failed");
         MH_RemoveHook(MH_ALL_HOOKS);
         return false;

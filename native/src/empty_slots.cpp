@@ -156,14 +156,39 @@ bool TemplateType(void* itemTemplate, uint64_t type[2])
     return t.lo || t.hi;
 }
 
+// Weapon Properties for the grip. 0 = unknown, leave it
+constexpr uint32_t TwoHandedProperty = 0x400, VersatileProperty = 0x800;
+uint32_t GripProperties(void* itemTemplate)
+{
+    const uint32_t flags = itemTemplate && cb.templateWeaponFlags ? cb.templateWeaponFlags(itemTemplate) : ~0u;
+    return flags == ~0u ? 0 : flags & (TwoHandedProperty | VersatileProperty);
+}
+
 // 2H look = no off hand
 bool LookTakesBothHands(void* itemTemplate)
 {
     uint64_t type[2];
-    return itemTemplate && cb.twoHandedType && TemplateType(itemTemplate, type) && cb.twoHandedType(type);
+    if (!itemTemplate)
+        return false;
+    if (cb.twoHandedType && TemplateType(itemTemplate, type) && cb.twoHandedType(type))
+        return true;
+    return (GripProperties(itemTemplate) & TwoHandedProperty) != 0;
 }
 
-bool SetWeaponSockets(void* request, void* itemTemplate, uint8_t slot, uint8_t drawn)
+uint8_t OtherHand(uint8_t slot)
+{
+    return slot == 3 || slot == 5 ? slot + 1 : slot - 1;
+}
+
+// is anything in the other hand (item or visible look)
+bool OtherHandBusy(void* world, uint64_t character, const Looks& looks, uint8_t slot)
+{
+    const uint8_t other = OtherHand(slot);
+    return HasItem(world, character, other) || (looks.templates[other] && !IsShield(looks.templates[other]));
+}
+
+// otherHandBusy: versatile goes one handed
+bool SetWeaponSockets(void* request, void* itemTemplate, uint8_t slot, uint8_t drawn, bool otherHandBusy)
 {
     TypeGuid type = Field<TypeGuid>(itemTemplate, TemplateEquipmentType);
     if (!type.lo && !type.hi)
@@ -173,19 +198,20 @@ bool SetWeaponSockets(void* request, void* itemTemplate, uint8_t slot, uint8_t d
     }
     if (!type.lo && !type.hi)
         return false;
-    Game<SelectSockets>(AddressId::SelectWeaponSockets)(&type, drawn, slot == 4 || slot == 6, 0, 0, slot,
+    const uint8_t versatile = otherHandBusy && (GripProperties(itemTemplate) & VersatileProperty);
+    Game<SelectSockets>(AddressId::SelectWeaponSockets)(&type, drawn, slot == 4 || slot == 6, versatile, 0, slot,
                                                         &Field<uint32_t>(request, 0x10), &Field<uint32_t>(request, 0x14));
     DEV_LOG("empty slot %u: type %016llx%016llx sockets %08x %08x", slot, type.hi, type.lo,
             Field<uint32_t>(request, 0x10), Field<uint32_t>(request, 0x14));
     return Field<uint32_t>(request, 0x10) != 0xFFFFFFFF;
 }
 
-#ifndef SLOTMOG_RELEASE
 }
+#ifndef SLOTMOG_RELEASE
 uint32_t devLastVisual = 0xFFFFFFFF;
+#endif
 namespace
 {
-#endif
 
 // colours that aren't in the request (+0x38) keep whatever the last dye set, so put all of them in.
 // visual (bank 0): { object, material, lod } x 0xC at +0x68. material (bank 5): vec3 params x 0x24 at +0x70
@@ -550,7 +576,8 @@ void AddWorldLooks(void* out, void* world, void* input, void* resources, const W
         VisualRequest request;
         Game<InitRequest>(AddressId::InitVisualRequest)(&request);
         const bool built = IsWeaponSlot(slot)
-                               ? FillWeaponVisual(&request, itemTemplate, slot) && SetWeaponSockets(&request, itemTemplate, slot, 0)
+                               ? FillWeaponVisual(&request, itemTemplate, slot) &&
+                                     SetWeaponSockets(&request, itemTemplate, slot, 0, OtherHandBusy(world, character, looks, slot))
                                : FillVisuals(&request, itemTemplate, &Field<uint64_t>(context.characterTemplate, 0x2d0), slot,
                                              looks.dyed[slot] ? &looks.dyes[slot] : nullptr);
         uint64_t shield = NullItem; // the shield's own model, so its status effects (a glow, a dip) play on it
@@ -628,6 +655,7 @@ void MaskIterator(void** world, uint64_t* character, void** functor)
     if (cb.afterEquipmentWalk)
         cb.afterEquipmentWalk(world, character, functor);
 }
+
 }
 
 void SetLog(void (*log)(const char*, ...))
@@ -700,6 +728,26 @@ bool TwoHandedFamily(uint32_t family)
     return false;
 }
 
+// 2H family if Two-Handed or versatile with a free hand, otherwise 1H
+const uint32_t* GripFamily(const uint64_t type[2], uint32_t properties, bool otherHandBusy)
+{
+    return FamilyOf(type, !otherHandBusy && (properties & (TwoHandedProperty | VersatileProperty)) != 0);
+}
+
+// hold it like the look's weapon. quarterstaffs are versatile so a javelin look got the spear stance
+void LookGripFamily(uint64_t* main, uint64_t* off, uint32_t* outMain)
+{
+    if (!outMain || !main || !IsValid(*main) || !cb.lookGrip)
+        return;
+    uint64_t type[2];
+    uint32_t properties;
+    if (!cb.lookGrip(*main, type, &properties))
+        return;
+    const uint32_t* family = GripFamily(type, properties, off && IsValid(*off));
+    if (family && *family != 0xFFFFFFFF && *family != *outMain)
+        Game<SetFixedString>(AddressId::AssignFixedString)(outMain, family);
+}
+
 // there's no greatsword + shield stance, it fell back to the 2H one and the off hand looked broken. use the real
 // weapon's family
 void RealMainFamilyBesideOffHand(uint64_t* main, uint64_t* off, uint32_t* outMain)
@@ -725,6 +773,7 @@ void RealMainFamilyBesideOffHand(uint64_t* main, uint64_t* off, uint32_t* outMai
 void ResolveFamiliesWithLooks(void* context, uint64_t* main, uint64_t* off, uint32_t* outMain, uint32_t* outOff)
 {
     originalResolveFamilies(context, main, off, outMain, outOff);
+    LookGripFamily(main, off, outMain);
     RealMainFamilyBesideOffHand(main, off, outMain);
     const uint64_t character = stanceCharacter;
     if (!IsValid(character) || !cb.itemType || !cb.twoHandedType)
@@ -751,7 +800,7 @@ void ResolveFamiliesWithLooks(void* context, uint64_t* main, uint64_t* off, uint
         mainTwoHanded = cb.itemType(world, *main, t) && cb.twoHandedType(t);
     }
     else if (mainLook)
-        mainTwoHanded = cb.twoHandedType(mainType);
+        mainTwoHanded = LookTakesBothHands(looks.templates[mainSlot]);
     // no shield looks on an empty hand so no shield stance
     const bool offLook = !offReal && !mainTwoHanded && looks.templates[offSlot] && !IsShield(looks.templates[offSlot]) &&
                          TemplateType(looks.templates[offSlot], offType);
@@ -763,7 +812,7 @@ void ResolveFamiliesWithLooks(void* context, uint64_t* main, uint64_t* off, uint
             Game<SetFixedString>(AddressId::AssignFixedString)(out, family);
     };
     if (mainLook)
-        assign(outMain, FamilyOf(mainType));
+        assign(outMain, GripFamily(mainType, GripProperties(looks.templates[mainSlot]), offReal || offLook));
     // not alone anymore -> one hand
     else if (mainReal && offLook && cb.itemType(world, *main, mainType))
         assign(outMain, FamilyOf(mainType));
@@ -862,6 +911,18 @@ bool ShieldTemplate(void* itemTemplate)
 {
     return itemTemplate && IsShield(itemTemplate);
 }
+void* RootOf(void* itemTemplate)
+{
+    return itemTemplate ? RootTemplate(itemTemplate) : nullptr;
+}
+
+int TypeTakesBothHands(const uint64_t type[2])
+{
+    const uint32_t* family = cb.keptString ? FamilyOf(type) : nullptr;
+    if (!family || *family == 0xFFFFFFFF)
+        return -1;
+    return TwoHandedFamily(*family) ? 1 : 0;
+}
 
 void AddPaperdollLook(void* request, uint8_t slot, void* params)
 {
@@ -908,7 +969,7 @@ void AddPaperdollLook(void* request, uint8_t slot, void* params)
     if (slot == 4 && IsShield(itemTemplate))
         return; // put away shields don't go anywhere
     if (FillWeaponVisual(request, itemTemplate, slot))
-        SetWeaponSockets(request, itemTemplate, slot, drawn);
+        SetWeaponSockets(request, itemTemplate, slot, drawn, OtherHandBusy(world, character, looks, slot));
 }
 
 DyeScope::DyeScope(const Dye* dye) : previousActive(dyeActive), previousSet(dyeSet), previous(dyeValue)
