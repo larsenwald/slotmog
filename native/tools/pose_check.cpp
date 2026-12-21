@@ -153,6 +153,21 @@ int main(int argc, char** argv) {
                 // real weapons always show
                 if (main.kind == Kind::Item && (!(ms || main.type.shield) || pose.main.args.drawn != main.drawn)) fail("real main weapon lost");
                 if (off.kind == Kind::Item && (!(os || off.type.shield) || pose.off.args.drawn != off.drawn)) fail("real off weapon lost");
+                // off hand only real item stays there
+                if (off.kind == Kind::Item && main.kind == Kind::None) {
+                    if (off.drawn && !pose.off.args.offHand) fail("lone real off item changes hands");
+                    const uint32_t own = off.drawn ? off.type.offDrawn : off.type.offStowed;
+                    if (os && own != NoString && ob != own) fail("lone real off item not on its off-hand bone");
+                }
+                // with the look's stance if there is one
+                if (off.kind == Kind::Item && !mainStance) {
+                    const uint32_t want = !off.worn ? (TwoHandGrip(off) ? off.type.family2H : off.type.family1H)
+                                        : StanceExists(NoString, off.type.family1H) ? off.type.family1H : bones.loneOffFamily;
+                    if (pose.offFamily != want) fail("lone real off item in another stance");
+                }
+                // rage grip only when raging, 2H or versatile melee
+                auto rageGrip = [&](Piece const& p, Args const& a) { return a.alternative && !(rage && (p.properties & 0x1000) && TwoHandGrip(p)); };
+                if ((ms && rageGrip(main, pose.main.args)) || (os && rageGrip(off, pose.off.args))) fail("raging grip out of place");
                 // same as two real weapons, if you could hold them
                 Piece rm, ro;
                 const bool sheetHeld = view == View::Sheet && drawn;
