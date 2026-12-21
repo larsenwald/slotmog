@@ -17,6 +17,13 @@ struct Looks
     Dye dyes[SlotCount]{};
     bool dyed[SlotCount]{};
 };
+struct StanceLook
+{ // look on an equipped weapon
+    bool hasType = false, hasFlags = false;
+    uint64_t type[2]{};
+    uint32_t weaponFlags = 0;
+    bool operator==(const StanceLook&) const = default;
+};
 using FindLooks = bool (*)(void* world, uint64_t character, Looks& looks);
 struct Callbacks
 {
@@ -33,10 +40,16 @@ struct Callbacks
     void (*afterEquipmentWalk)(void** world, uint64_t* character, void** functor);
     // type and Weapon Properties of the look on an equipped weapon. false = no look
     bool (*lookGrip)(uint64_t item, uint64_t type[2], uint32_t* weaponFlags);
-    uint32_t (*templateWeaponFlags)(void* itemTemplate); // ~0u if unknown
+    uint32_t (*templateWeaponFlags)(void* itemTemplate);              // ~0u if unknown
+    bool (*serverLook)(void* world, uint64_t item, StanceLook& look); // server item version
+    void* (*animationSet)(void* world, uint64_t character);
+    void (*stancePicked)(void* world, uint64_t character);
+    const char* (*stringText)(uint32_t id);
 };
 
 bool Install(const Callbacks& callbacks);
+bool InstallStances(); // server stances + fallback for attacks the look's stance doesn't have
+void ForgetStances();  // characters are gone
 void SetLog(void (*log)(const char*, ...));
 void* BuildWorld(void* out, void** world, void* input, void* resources, void* fallback, void* callbacks,
                  void* (*original)(void*, void*, void*, void*, void*, void*));

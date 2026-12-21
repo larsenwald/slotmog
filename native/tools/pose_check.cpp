@@ -153,6 +153,12 @@ int main(int argc, char** argv) {
                 // real weapons always show
                 if (main.kind == Kind::Item && (!(ms || main.type.shield) || pose.main.args.drawn != main.drawn)) fail("real main weapon lost");
                 if (off.kind == Kind::Item && (!(os || off.type.shield) || pose.off.args.drawn != off.drawn)) fail("real off weapon lost");
+                // same number of weapons in stance and hands or attack anims go missing.
+                // shields don't count. not checked: swaps between shield and weapon
+                if (view == View::World) {
+                    if (mainStance != (main.kind == Kind::Item) && !(off.kind == Kind::Item && main.kind != Kind::Item)) fail("main hand not in the stance");
+                    if (offStance != (off.kind == Kind::Item)) fail("off hand not in the stance");
+                }
                 // off hand only real item stays there
                 if (off.kind == Kind::Item && main.kind == Kind::None) {
                     if (off.drawn && !pose.off.args.offHand) fail("lone real off item changes hands");

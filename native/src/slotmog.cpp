@@ -416,12 +416,13 @@ void* GetComponentRaw(void* world, uint64_t h, AddressId typeId, size_t size) {
 uint32_t* GovTemplateId(uint64_t item) { return reinterpret_cast<uint32_t*>(GetComponentRaw(g_world, item, TID_GameObjectVisual, 0x14)); }
 
 // {0,-1} if not equipped
-SlotKey EquippedAt(uint64_t item) {
-    auto w = reinterpret_cast<uint64_t*>(GetComponentRaw(g_world, item, TID_Wielding, 8));
-    auto m = reinterpret_cast<uint8_t*>(GetComponentRaw(g_world, item, TID_InventoryMember, 0x10));
+SlotKey EquippedAt(uint64_t item, void* world) {
+    auto w = reinterpret_cast<uint64_t*>(GetComponentRaw(world, item, TID_Wielding, 8));
+    auto m = reinterpret_cast<uint8_t*>(GetComponentRaw(world, item, TID_InventoryMember, 0x10));
     if (!w || !m || w[0] == NullHandle) return { 0, -1 };
     return { w[0], *reinterpret_cast<int16_t*>(m + 8) };
 }
+SlotKey EquippedAt(uint64_t item) { return EquippedAt(item, g_world); }
 
 // everything they carry incl. bags
 struct CarriedItem {
@@ -1363,6 +1364,99 @@ bool LookGrip(uint64_t item, uint64_t type[2], uint32_t* flags) {
     return g_world && LookGripLockedSEH(item, type, flags);
 }
 
+// server stances
+//
+// host also runs the server in this process, own thread, own characters. it times attacks from animations so it needs
+// the looks too. can't touch g_slots from there, client frame hands over what it needs
+std::mutex g_stanceMx;   // for the four below. ok to take with g_mx held, NOT the other way round
+std::map<LookKey, empty_slots::StanceLook> g_stanceLooks;
+std::map<Guid, uint64_t> g_serverCharacters;
+std::map<Guid, int> g_serverStale;             // repick stance -> tries left
+uint64_t g_stanceRev = UINT64_MAX;             // rev we built this from
+
+void PublishStanceLooks() {   // game thread, needs g_mx
+    if (g_stanceRev == g_rev) return;
+    g_stanceRev = g_rev;
+    std::map<LookKey, empty_slots::StanceLook> now;
+    for (auto& [key, look] : g_slots) {
+        if (key.second < 3 || key.second > 6) continue;
+        if (!look.resolved) { look.resolved = true; if (!ResolveLookSEH(look)) Log("look %s: template not found, slot left alone", look.guid.c_str()); }
+        if (!look.tmpl) continue;
+        empty_slots::StanceLook& l = now[key];
+        const Guid type = LookEquipmentType(look);
+        const uint32_t flags = TemplateWeaponFlagsSEH(look.tmpl);
+        l.hasType = type != Guid{};
+        l.type[0] = type.first; l.type[1] = type.second;
+        l.hasFlags = flags != UnknownFlags;
+        l.weaponFlags = l.hasFlags ? flags : 0;
+    }
+    std::lock_guard<std::mutex> lk(g_stanceMx);
+    auto changed = [](auto const& a, auto const& b) {
+        for (auto const& [key, look] : a) { auto it = b.find(key); if (it == b.end() || !(it->second == look)) g_serverStale[key.first] = 3600; }
+    };
+    changed(now, g_stanceLooks);
+    changed(g_stanceLooks, now);
+    g_stanceLooks.swap(now);
+}
+
+void ForgetServerCharacters() {
+    { std::lock_guard<std::mutex> lk(g_stanceMx); g_serverCharacters.clear(); g_serverStale.clear(); }
+    empty_slots::ForgetStances();
+}
+
+bool ServerLook(void* world, uint64_t item, empty_slots::StanceLook& look) {   // server thread
+    const SlotKey at = EquippedAt(item, world);
+    Guid g;
+    if (at.second < 3 || at.second > 6 || !UuidOf(at.first, g, world)) return false;
+    std::lock_guard<std::mutex> lk(g_stanceMx);
+    auto it = g_stanceLooks.find({ g, at.second });
+    if (it == g_stanceLooks.end()) return false;
+    look = it->second;
+    return true;
+}
+
+uint16_t* g_tidAnimationSet = nullptr;   // ls::AnimationSetComponent { entries; FixedString stance @0x10 }
+void* AnimationSetOf(void* world, uint64_t chr) {   // class component, storage has pointers
+    auto p = static_cast<void**>(GetComponentByTid(world, chr, g_tidAnimationSet, 8));
+    return p ? *p : nullptr;
+}
+
+using ServerStanceUpdate_t = void(__fastcall*)(void* system, void** ctx);
+ServerStanceUpdate_t o_ServerStanceUpdate = nullptr;
+thread_local bool t_serverStances = false;
+void StancePicked(void* world, uint64_t chr) {
+    Guid g;
+    if (!t_serverStances || !UuidOf(chr, g, world)) return;
+    std::lock_guard<std::mutex> lk(g_stanceMx);
+    g_serverCharacters[g] = chr;
+    g_serverStale.erase(g);
+}
+
+// stance only gets picked on draw/sheathe/switch, so request it like RefreshOutfit does. ignored during an attack,
+// keep retrying
+void __fastcall hk_ServerStanceUpdate(void* system, void** ctx) {
+    std::vector<std::pair<Guid, uint64_t>> ask;
+    {
+        std::lock_guard<std::mutex> lk(g_stanceMx);
+        for (auto it = g_serverStale.begin(); it != g_serverStale.end();) {
+            auto chr = g_serverCharacters.find(it->first);
+            if (chr == g_serverCharacters.end() || --it->second < 0) { it = g_serverStale.erase(it); continue; }   // never drawn, will get picked then
+            ask.push_back({ it->first, chr->second });
+            ++it;
+        }
+    }
+    for (auto& [uuid, chr] : ask) {
+        Guid now;
+        uint64_t h = chr;
+        if (ctx && UuidOf(h, now, *ctx) && now == uuid)
+            At<void*(__fastcall*)(void**, uint64_t const*)>(AddressId::RequestServerStanceRefresh)(ctx, &h);
+        else { std::lock_guard<std::mutex> lk(g_stanceMx); g_serverCharacters.erase(uuid); }
+    }
+    t_serverStances = true;
+    o_ServerStanceUpdate(system, ctx);
+    t_serverStances = false;
+}
+
 // item standing in for an empty slot on a dummy, see DummySlot
 struct DonorLook { uint64_t item = NullHandle; void* tmpl = nullptr; bool dyed = false; empty_slots::Dye dye{}; };
 thread_local DonorLook t_donor;
@@ -1606,6 +1700,7 @@ void RestoreLooks(save_looks::Records const& records, bool unloading) {
     g_hidden.swap(hidden);
     g_rev++;
     if (unloading) {
+        ForgetServerCharacters();
         g_world = nullptr;
         g_applied.clear();
     }
@@ -2731,6 +2826,7 @@ void __fastcall hk_ReloadProc(uint8_t* system, void** worldRef) {
             ui::actions.clear();
         }
     }
+    { std::lock_guard<std::recursive_mutex> lk(g_mx); if (g_world) PublishStanceLooks(); }
     o_ReloadProc(system, worldRef);
     if (*worldRef && g_world == *worldRef) {
         UpdatePanel();
@@ -2990,7 +3086,8 @@ bool Start() {   // false = stay off
         MH_CreateHook(reinterpret_cast<void*>(g_base + 0x17d7a50), (void*)&hk_SaveModsMatch, nullptr);
 #endif
     if (!empty_slots::InstallDyes()) { Log("dyes: hook setup failed"); MH_RemoveHook(MH_ALL_HOOKS); return false; }
-    if (!empty_slots::Install({ &FindEmptySlotLooks, &GetCampMode, &SelectedWeaponSet, &KeptString, &ItemTemplates, &ItemType, &ItemProperties, &AlternativeGrip, &AfterEquipmentWalk, &LookGrip, &TemplateWeaponFlags })) {
+    if (!empty_slots::Install({ &FindEmptySlotLooks, &GetCampMode, &SelectedWeaponSet, &KeptString, &ItemTemplates, &ItemType, &ItemProperties, &AlternativeGrip, &AfterEquipmentWalk, &LookGrip, &TemplateWeaponFlags,
+                                &ServerLook, &AnimationSetOf, &StancePicked, [](uint32_t id) { return FsString(id); } })) {
         Log("empty slots: hook setup failed");
         MH_RemoveHook(MH_ALL_HOOKS);
         return false;

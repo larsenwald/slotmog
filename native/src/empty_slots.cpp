@@ -1,12 +1,16 @@
 #include "empty_slots.h"
 
 #include <windows.h>
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <intrin.h>
+#include <map>
+#include <mutex>
 #include <new>
+#include <utility>
 #include "MinHook.h"
 #include "game_addresses.h"
 #include "weapon_pose.h"
@@ -251,6 +255,27 @@ weapon_pose::Piece ItemPiece(void* world, uint64_t item, bool drawn)
     }
     p.type = ReadType(type);
     p.realType = real && TemplateType(real, realType) ? ReadType(realType) : p.type;
+    return p;
+}
+
+// same but for a server item
+weapon_pose::Piece ServerPiece(void* world, uint64_t item)
+{
+    weapon_pose::Piece p;
+    p.kind = weapon_pose::Kind::Item;
+    p.drawn = true;
+    p.properties = cb.itemProperties(world, item);
+    uint64_t type[2]{};
+    cb.itemType(world, item, type);
+    p.type = p.realType = ReadType(type);
+    StanceLook look;
+    if (!cb.serverLook(world, item, look))
+        return p;
+    p.worn = true;
+    if (look.hasType)
+        p.type = ReadType(look.type);
+    if (look.hasType && look.hasFlags)
+        p.properties = look.weaponFlags;
     return p;
 }
 
@@ -924,13 +949,15 @@ bool SetWeaponSockets(void* request, void* itemTemplate, uint8_t slot, const wea
 }
 }
 
-// Picks the animation set for a pair (WeaponAnimationSetData, main family + off family). The game only asks about real
-// items. Client only, the server's handles mean nothing here
+// animation set for main + off hand. client and server HAVE to agree, the server times hits with it
 using PickAnimationSet = void (*)(uint64_t* context, char a, char b, uint32_t* out, int c);
 using ResolveFamilies = void (*)(void* context, uint64_t* main, uint64_t* off, uint32_t* outMain, uint32_t* outOff);
 PickAnimationSet originalPickAnimationSet;
 ResolveFamilies originalResolveFamilies;
 thread_local uint64_t stanceCharacter = NullItem;
+bool stancesReady = false;
+thread_local bool askReal = false;       // use the real weapons' stance
+thread_local bool looksAnswered = false; // last answer involved a look
 
 void PickPaperdollAnimationSet(uint64_t* context, char a, char b, uint32_t* out, int c)
 {
@@ -944,13 +971,19 @@ void ResolveFamiliesForPair(void* context, uint64_t* main, uint64_t* off, uint32
 {
     originalResolveFamilies(context, main, off, outMain, outOff);
     auto global = *Game<uint8_t**>(AddressId::ClientSingleton);
-    void* world = global ? Field<void*>(global, 0x1a8) : nullptr;
-    if (!world || !context || Field<void*>(context, 0) != world || !cb.itemType)
+    void* clientWorld = global ? Field<void*>(global, 0x1a8) : nullptr;
+    void* world = context ? Field<void*>(context, 0) : nullptr;
+    if (!world || !cb.itemType)
+        return;
+    const bool server = world != clientWorld;
+    if (askReal && server)
+        return;
+    if (server && !stancesReady)
         return;
     const bool mainReal = main && IsValid(*main), offReal = off && IsValid(*off);
     Pair pair;
     weapon_pose::View view = weapon_pose::View::World;
-    if (IsValid(stanceCharacter))
+    if (!server && IsValid(stanceCharacter))
     {
         const int selected = cb.selectedWeaponSet ? cb.selectedWeaponSet(world, stanceCharacter) : -1;
         if (selected >= 0)
@@ -965,9 +998,9 @@ void ResolveFamiliesForPair(void* context, uint64_t* main, uint64_t* off, uint32
         }
     }
     if (mainReal)
-        pair.main = ItemPiece(world, *main, true);
+        pair.main = server ? ServerPiece(world, *main) : ItemPiece(world, *main, true);
     if (offReal)
-        pair.off = ItemPiece(world, *off, true);
+        pair.off = server ? ServerPiece(world, *off) : ItemPiece(world, *off, true);
 #ifndef SLOTMOG_RELEASE
     if (GetEnvironmentVariableA("SLOTMOG_STACK", nullptr, 0) || GetFileAttributesA("slotmog_stack") != INVALID_FILE_ATTRIBUTES)
     {
@@ -981,8 +1014,17 @@ void ResolveFamiliesForPair(void* context, uint64_t* main, uint64_t* off, uint32
         DEV_LOG("stance stack:%s", line);
     }
 #endif
+    if (askReal)
+    { // client items already have the look's type, so that answer was for the looks
+        auto own = [&](weapon_pose::Piece& p, uint64_t item)
+        { p.worn = false; p.type = p.realType; p.properties = cb.itemProperties(world, item); };
+        if (mainReal)
+            own(pair.main, *main);
+        if (offReal)
+            own(pair.off, *off);
+    }
     const weapon_pose::Pose pose = weapon_pose::Decide(view, pair.main, pair.off, false, PlainBones());
-    if (!HasLooks(pair.main, pair.off))
+    if (!askReal && !HasLooks(pair.main, pair.off))
     {
 #ifndef SLOTMOG_RELEASE
         if ((mainReal || offReal) && (!mainReal || pair.main.type.known) && (!offReal || pair.off.type.known) &&
@@ -991,13 +1033,82 @@ void ResolveFamiliesForPair(void* context, uint64_t* main, uint64_t* off, uint32
 #endif
         return;
     }
+    looksAnswered = true;
     auto assign = [](uint32_t* out, uint32_t family)
     {
-        if (out && family != weapon_pose::NoString && *out != family)
-            Game<SetFixedString>(AddressId::AssignFixedString)(out, &family);
+        if (!out || family == weapon_pose::NoString || *out == family)
+            return;
+        Game<SetFixedString>(AddressId::AssignFixedString)(out, &family);
     };
     assign(outMain, pose.mainFamily);
     assign(outOff, pose.offFamily);
+}
+
+// staves have no Sneak Attack, so a dagger that looks like a staff just stood there. fall back to the real stance
+using StanceKey = std::pair<void*, uint32_t>; // (ls::AnimationSetComponent, the look's stance)
+std::mutex stanceMutex;
+std::map<StanceKey, uint32_t> realStances; // -> real stance. both point into
+                                           // the stance table, not refcounted here
+std::atomic<int> realStanceCount{0};
+
+using PickStance = uint32_t* (*)(uint32_t* out, void* context, uint64_t* character, int set);
+using ThrownStance = void (*)(void* context, uint64_t* character, uint64_t* item, uint32_t* out);
+PickStance originalPickStance;
+ThrownStance originalThrownStance;
+
+// NoString when it's the same as the shown one
+void RememberStance(void* world, uint64_t character, uint32_t shown, uint32_t real)
+{
+    void* set = cb.animationSet(world, character);
+    if (!set || shown == weapon_pose::NoString)
+        return;
+    DEV_LOG("stance: world %p character %016llx set %p shown %08x real %08x (component says %08x)", world, character, set, shown, real, Field<uint32_t>(set, 0x10));
+    std::lock_guard<std::mutex> lock(stanceMutex);
+    if (real == weapon_pose::NoString || real == shown)
+        realStances.erase({set, shown});
+    else
+        realStances[{set, shown}] = real;
+    realStanceCount = static_cast<int>(realStances.size());
+}
+
+template <class Ask>
+void PickBoth(void* context, uint64_t* character, uint32_t* out, Ask ask)
+{
+    looksAnswered = false;
+    ask(out);
+    uint32_t real = weapon_pose::NoString;
+    if (looksAnswered)
+    {
+        askReal = true;
+        ask(&real);
+        askReal = false;
+    }
+    void* world = Field<void*>(context, 0);
+    RememberStance(world, *character, *out, real);
+    const uint32_t none = weapon_pose::NoString;
+    if (real != none)
+        Game<SetFixedString>(AddressId::AssignFixedString)(&real, &none);
+    cb.stancePicked(world, *character);
+}
+
+uint32_t* PickStanceForLooks(uint32_t* out, void* context, uint64_t* character, int set)
+{
+    PickBoth(context, character, out, [&](uint32_t* o)
+             { originalPickStance(o, context, character, set); });
+    return out;
+}
+
+void ThrownStanceForLooks(void* context, uint64_t* character, uint64_t* item, uint32_t* out)
+{
+    PickBoth(context, character, out, [&](uint32_t* o)
+             { originalThrownStance(context, character, item, o); });
+}
+
+void ForgetStances()
+{
+    std::lock_guard<std::mutex> lock(stanceMutex);
+    realStances.clear();
+    realStanceCount = 0;
 }
 
 bool Install(const Callbacks& callbacks)
