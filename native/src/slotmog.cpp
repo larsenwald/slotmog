@@ -701,7 +701,6 @@ bool FindEmptySlotLooks(void* world, uint64_t chr, empty_slots::Looks& looks) {
     return found;
 }
 
-#ifndef SLOTMOG_RELEASE
 Guid TypeGuid(const char* text) {   // string -> raw uuid
     auto hex = [&](int at, int n) { uint64_t v = 0; for (int i = 0; i < n; ++i) { char c = text[at + i];
         v = v * 16 + (c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10); } return v; };
@@ -710,6 +709,7 @@ Guid TypeGuid(const char* text) {   // string -> raw uuid
     return { lo, hi };
 }
 
+#ifndef SLOTMOG_RELEASE
 // dev: dump equipment types from etypes.txt (one guid per line) for pose_check
 void DumpTypes() {
     FILE* f = _wfopen((g_dir + L"\\etypes.txt").c_str(), L"r");
