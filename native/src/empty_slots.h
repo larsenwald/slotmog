@@ -62,6 +62,7 @@ bool MaterialDefaultsReady();
 // they can have the look's effects without the character's. If false they don't get effects at all.
 extern bool lookModelsOwned;
 #ifndef SLOTMOG_RELEASE
+void LogModelChecks();
 extern uint32_t devLastVisual; // dev
 #endif
 struct DyeScope

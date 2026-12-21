@@ -819,6 +819,17 @@ void OverrideBone(const weapon_pose::Hand& hand, uint32_t* bone)
         Game<SetFixedString>(AddressId::AssignFixedString)(bone, &hand.bone);
 }
 
+// dev: check weapon_pose.h against the real game on every call and count hits as well as misses.
+// command is "posecheck"
+#ifndef SLOTMOG_RELEASE
+std::atomic<uint32_t> modelOk[3], modelBad[3]; // selector args, bone, stance
+bool ModelCheck(int what, bool ok)
+{
+    ++(ok ? modelOk : modelBad)[what];
+    return ok;
+}
+#endif
+
 bool WeaponArgs(uint8_t slot, const weapon_pose::Args& game, weapon_pose::Hand& hand, weapon_pose::Type& shownType)
 {
     Pair pair;
@@ -847,8 +858,16 @@ bool WeaponArgs(uint8_t slot, const weapon_pose::Args& game, weapon_pose::Hand& 
     const weapon_pose::Pose pose = weapon_pose::Decide(view, pair.main, pair.off, raging, PlainBones());
     hand = IsOffHand(slot) ? pose.off : pose.main;
     shownType = self.type;
+    const bool looks = HasLooks(pair.main, pair.off);
+#ifndef SLOTMOG_RELEASE
+    const weapon_pose::Args& out = hand.args;
+    if (!looks && !ModelCheck(0, out == game))
+        DEV_LOG("pose: MODEL DIFFERS slot %u view %d: game %d%d%d%d model %d%d%d%d", slot, (int)view, game.drawn, game.offHand, game.oneHanded,
+                game.alternative, out.drawn, out.offHand, out.oneHanded, out.alternative);
+#else
     (void)game;
-    return HasLooks(pair.main, pair.off); // no looks, leave it alone
+#endif
+    return looks; // no looks, leave it alone
 }
 
 void SelectSocketsForPair(const TypeGuid* type, uint8_t drawn, uint8_t offHand, uint8_t versatile, uint8_t alternative,
@@ -869,9 +888,29 @@ void SelectSocketsForPair(const TypeGuid* type, uint8_t drawn, uint8_t offHand, 
         alternative = a.alternative;
     }
     originalSelectSockets(type, drawn, offHand, versatile, alternative, slot, bone, sourceBone);
+#ifndef SLOTMOG_RELEASE
+    if (shownType.known)
+    {
+        uint32_t model = weapon_pose::SelectBone(shownType, {drawn != 0, offHand != 0, versatile != 0, alternative != 0});
+        static uint32_t none = 0;
+        const uint32_t got = cb.keptString(none, "NONE") == *bone ? weapon_pose::NoString : *bone;
+        if (!ModelCheck(1, model == got))
+            DEV_LOG("pose: MODEL DIFFERS slot %u bone %08x model %08x", slot, got, model);
+        if (posed)
+            DEV_LOG("pose: slot %u final bone %08x", slot, hand.bone != weapon_pose::NoString ? hand.bone : got);
+    }
+#endif
     if (posed)
         OverrideBone(hand, bone);
 }
+
+#ifndef SLOTMOG_RELEASE
+void LogModelChecks()
+{
+    DEV_LOG("posecheck: arguments %u ok %u bad, bones %u ok %u bad, stances %u ok %u bad", modelOk[0].load(), modelBad[0].load(), modelOk[1].load(),
+            modelBad[1].load(), modelOk[2].load(), modelBad[2].load());
+}
+#endif
 
 namespace
 {
@@ -948,6 +987,11 @@ void ResolveFamiliesForPair(void* context, uint64_t* main, uint64_t* off, uint32
     const weapon_pose::Pose pose = weapon_pose::Decide(view, pair.main, pair.off, false, PlainBones());
     if (!HasLooks(pair.main, pair.off))
     {
+#ifndef SLOTMOG_RELEASE
+        if ((mainReal || offReal) && (!mainReal || pair.main.type.known) && (!offReal || pair.off.type.known) &&
+            !ModelCheck(2, (!mainReal || pose.mainFamily == *outMain) && (!offReal || pose.offFamily == *outOff)))
+            DEV_LOG("pose: MODEL DIFFERS stance %08x %08x model %08x %08x", *outMain, *outOff, pose.mainFamily, pose.offFamily);
+#endif
         return;
     }
     auto assign = [](uint32_t* out, uint32_t family)

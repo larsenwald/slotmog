@@ -2766,6 +2766,7 @@ void __fastcall hk_ReloadProc(uint8_t* system, void** worldRef) {
             else if (c.op == "inv") InvDump(c.h);
             else if (c.op == "sndlog") SndLogSEH();
             else if (c.op == "etypes") DumpTypes();
+            else if (c.op == "posecheck") empty_slots::LogModelChecks();
             else if (c.op == "eqv") EquipmentVisualsSEH(c.h);
             else if (c.op == "loadsave" && guid[0]) LoadSaveSEH(guid);
             else if (c.op == "picker") {
