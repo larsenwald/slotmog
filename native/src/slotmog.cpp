@@ -1176,7 +1176,7 @@ void __fastcall hk_StatusModelQueue(uint8_t* system, void* context) {
 constexpr size_t OFF_TemplateStats = 0x290;             // ItemTemplate: OverrideableProperty<FixedString> Stats
 constexpr size_t OFF_StatsObjects = 0xc0;               // stats entries by name
 constexpr size_t OFF_TypeSoundAttack = 0x4c, OFF_TypeSoundEquipment = 0x50;   // EquipmentType
-constexpr int LabelType = 2, LabelWeight = 4, LabelAttack = 5, LabelCount = 16;   // label component, u32s
+constexpr int LabelMaterial = 0, LabelType = 2, LabelWeight = 4, LabelAttack = 5, LabelCount = 16;   // label component, u32s
 using WeaponWeightClassOf_t = const uint32_t*(__fastcall*)(void** world, uint64_t* item);
 using SoundLabelsOf_t = const uint32_t*(__fastcall*)(void* world, uint64_t item);
 WeaponWeightClassOf_t o_WeaponWeightClassOf = nullptr;
@@ -1196,6 +1196,16 @@ const uint32_t* LookWeightClass(Look const& look) {
     const float kg = At<float(__fastcall*)(void*, const uint32_t*)>(AddressId::ReadStatFloat)(object, &name);
     const int grams = static_cast<int>(kg * 1000 + 0.5f);
     return grams > 0 ? At<const uint32_t*(__fastcall*)(const int*, void*)>(AddressId::WeightClass)(&grams, stats) : nullptr;
+}
+
+// "Wood", "Metal"... first sound material on the look's model. null if we don't have the functions
+const uint32_t* LookMaterial(Look const& look) {
+    auto typeOf = At<uint8_t(__fastcall*)(void*)>(AddressId::VisualMaterialType);
+    auto nameOf = At<const uint32_t*(__fastcall*)(uint8_t)>(AddressId::MaterialTypeName);
+    if (!typeOf || !nameOf || !At<void*>(AddressId::ResourceManagerPtr)) return nullptr;
+    const uint32_t id = empty_slots::VisualOf(look.tmpl);
+    void* visual = id == 0xFFFFFFFF ? nullptr : empty_slots::GameResource(0, id);
+    return nameOf(visual ? typeOf(visual) : 0);
 }
 
 Look const* WeaponLook(uint64_t item) {   // needs g_mx
@@ -1225,6 +1235,7 @@ const uint32_t* LookLabelsSEH(uint64_t item, const uint32_t* own) {
         l.v[LabelType] = *reinterpret_cast<const uint32_t*>(type + OFF_TypeSoundEquipment);
         l.v[LabelAttack] = *reinterpret_cast<const uint32_t*>(type + OFF_TypeSoundAttack);
         l.v[LabelWeight] = *weight;
+        if (const uint32_t* material = LookMaterial(*look)) l.v[LabelMaterial] = *material;
         return l.v;
     } __except (EXCEPTION_EXECUTE_HANDLER) { return nullptr; }
 }
@@ -2093,6 +2104,16 @@ const char* FsStringSEH(uint32_t id) {
     __except (EXCEPTION_EXECUTE_HANDLER) { return nullptr; }
 }
 
+// dev: LookMaterial should match the game's own label on an item with no look
+void LabelCheck(uint64_t item) {
+    const uint32_t* own = o_SoundLabelsOf ? o_SoundLabelsOf(g_world, item) : nullptr;
+    Look look; look.tmpl = FindTemplate(RealTemplateId(item));
+    const uint32_t* ours = look.tmpl ? LookMaterial(look) : nullptr;
+    if (!own || !ours) { Log("labelcheck %016llx: none (own %p ours %p)", item, own, ours); return; }
+    Log("labelcheck %016llx %s: %s game %s ours %s", item, FsString(RealTemplateId(item)), own[LabelMaterial] == *ours ? "ok" : "BAD", FsString(own[LabelMaterial]), FsString(*ours));
+}
+void LabelCheckSEH(uint64_t item) { __try { LabelCheck(item); } __except (EXCEPTION_EXECUTE_HANDLER) { Log("labelcheck %016llx: exception", item); } }
+
 void ResDumpSEH(uint32_t type, uint32_t id) {
     __try {
         void* r = empty_slots::GameResource(type, id);
@@ -2758,6 +2779,7 @@ void __fastcall hk_ReloadProc(uint8_t* system, void** worldRef) {
             }
             else if (c.op == "refs") RefsDump(guid);
             else if (c.op == "templates") TemplateCheckSEH();
+            else if (c.op == "labelcheck") LabelCheckSEH(c.h);
             else if (c.op == "strings" && guid[0]) StringDump(guid);
             else if (c.op == "idtext") { const uint32_t id = (uint32_t)strtoul(guid, nullptr, 16); char now[64]; TextSEH(id, now); Log("idtext %08x count %d reads %s template %p", id, RefsSEH(id), now, FindTemplate(id)); }
             else if (c.op == "comps") CompsSEH(c.h);

@@ -11,3 +11,9 @@ second copy of the game runs in sandboxie, the dll checks for SbieDll.dll to kno
     comps <entity>
 
 always test: join, leave + rejoin, one side without the mod
+
+more commands (larsenwald)
+    etypes      dumps the weapon types in etypes.txt to the log, for pose_check
+    posecheck   how often weapon_pose.h agrees with the game
+    sndlog      logs every sound event
+    loadsave    loads a save by folder name, only on 4.1.1.7854485

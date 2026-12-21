@@ -473,10 +473,7 @@ bool FillVisuals(void* request, void* itemTemplate, const void* body, uint8_t sl
 // kind 0 items.
 bool FillWeaponVisual(void* request, void* itemTemplate, uint8_t slot)
 {
-    uint32_t visual = Field<uint32_t>(itemTemplate, 0x74);
-    if (visual == 0xFFFFFFFF)
-        if (void* root = RootTemplate(itemTemplate))
-            visual = Field<uint32_t>(root, 0x74);
+    uint32_t visual = VisualOf(itemTemplate);
     if (visual == 0xFFFFFFFF)
         return false;
     struct
@@ -1064,6 +1061,15 @@ bool ShieldTemplate(void* itemTemplate)
 {
     return itemTemplate && IsShield(itemTemplate);
 }
+uint32_t VisualOf(void* itemTemplate)
+{
+    const uint32_t visual = Field<uint32_t>(itemTemplate, 0x74);
+    if (visual != 0xFFFFFFFF)
+        return visual;
+    void* root = RootTemplate(itemTemplate);
+    return root ? Field<uint32_t>(root, 0x74) : visual;
+}
+
 void* RootOf(void* itemTemplate)
 {
     return itemTemplate ? RootTemplate(itemTemplate) : nullptr;

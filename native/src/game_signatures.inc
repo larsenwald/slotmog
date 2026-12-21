@@ -158,3 +158,5 @@ SIG(StatusModelQueue, Direct, 0, 0x01980e70, 2, "48 89 5C 24 18 55 56 57 41 54 4
 SIG(EntityAlive, Rip, 8, 0x040181e0, 2, "48 8B 8E 08 02 00 00 E8 ?? ?? ?? ?? 84 C0 74 ?? 41 B7 01 48 89 5C 24 30 4C 8D 44 24 30 48 8D 54 24 60 48 8B CE E8 ?? ?? ?? ??")
 SIG(StatusEffectTarget, Rip, 38, 0x01b6eaa0, 2, "48 8B 8E 08 02 00 00 E8 ?? ?? ?? ?? 84 C0 74 ?? 41 B7 01 48 89 5C 24 30 4C 8D 44 24 30 48 8D 54 24 60 48 8B CE E8 ?? ?? ?? ??")
 SIG(RequestStanceRefresh, Rip, 12, 0x01a189c0, 2, "49 3B DD 74 14 48 8B D3 49 8B CC E8 ?? ?? ?? ?? 48 83 C3 08 49 3B DD 75 EC 48 8D 4C 24 ?? E8 ?? ?? ?? ?? 48 8B 8D 40 01 00 00")
+SIG(VisualMaterialType, Direct, 0, 0x03ca3990, 2, "41 56 48 83 EC 30 0F B6 81 22 01 00 00 4C 8B F1 84 C0")
+SIG(MaterialTypeName, Direct, 0, 0x03d1f540, 2, "0F B6 C1 83 F8 33 0F 87 ?? ?? ?? ?? 48 8D 15 ?? ?? ?? ?? 8B 8C 82")

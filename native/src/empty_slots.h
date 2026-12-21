@@ -41,7 +41,8 @@ void SetLog(void (*log)(const char*, ...));
 void* BuildWorld(void* out, void** world, void* input, void* resources, void* fallback, void* callbacks,
                  void* (*original)(void*, void*, void*, void*, void*, void*));
 bool ShieldTemplate(void* itemTemplate);
-void* RootOf(void* itemTemplate); // or itself
+uint32_t VisualOf(void* itemTemplate); // falls back to the root's
+void* RootOf(void* itemTemplate);      // or itself
 void AddPaperdollLook(void* request, uint8_t slot, void* params);
 struct SheetScope
 { // set while the paperdoll builds a slot
