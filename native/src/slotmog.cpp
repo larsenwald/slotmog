@@ -383,21 +383,29 @@ uint16_t* g_tidVisibility = nullptr;   // ecl::equipment::VisualsVisibilityState
 
 // refresh after a look change, needs g_mx. goes through the game's update if possible, full reload if not
 // (the reload makes the character light flicker)
-void RefreshOutfit(uint64_t chr) {
+//
+// stance is separate, it only gets picked again on draw/sheathe/switch. use the same request unsheathe does:
+// ecl::unsheath::RefreshAnimationSubSetRequestOneFrameComponent
+std::set<uint64_t> g_stanceRefresh;   // g_mx
+void RefreshOutfit(uint64_t chr, int slot) {
+    if (slot >= 3 && slot <= 6) g_stanceRefresh.insert(chr);
     if (g_tidVisibility) g_outfitRefresh.insert(chr);
     else g_reload.insert(chr);
 }
 using EquipVisualsUpdate_t = void(__fastcall*)(void* system, void** ctx);
 EquipVisualsUpdate_t o_EquipVisualsUpdate = nullptr;
 void __fastcall hk_EquipVisualsUpdate(void* system, void** ctx) {
-    std::set<uint64_t> todo;
-    { std::lock_guard<std::recursive_mutex> lk(g_mx); todo.swap(g_outfitRefresh); }
+    std::set<uint64_t> todo, stances;
+    { std::lock_guard<std::recursive_mutex> lk(g_mx); todo.swap(g_outfitRefresh); stances.swap(g_stanceRefresh); }
     for (uint64_t h : todo)
         if (!MarkComponentChanged(ctx ? *ctx : nullptr, h, g_tidVisibility, 0x48))
             Log("outfit refresh: %016llx could not be flagged", h);
 #ifndef SLOTMOG_RELEASE
         else Log("outfit refresh: %016llx flagged (world %p, g_world %p)", h, ctx ? *ctx : nullptr, (void*)g_world);
 #endif
+    if (auto request = At<void*(__fastcall*)(void**, uint64_t const*)>(AddressId::RequestStanceRefresh); request && ctx)
+        for (uint64_t h : stances)
+            if (StorageRef ref; StorageRefOf(*ctx, h, ref)) request(ctx, &h);
     o_EquipVisualsUpdate(system, ctx);
 }
 
@@ -1633,7 +1641,7 @@ void SetSlotLook(uint64_t chr, int slot, std::string const& guid, std::string co
     if (net_sync::IsRemoteClient()) net_sync::SendOp({ { g.first, g.second }, slot, net_sync::Op::Set, guid, name });
     Log("slot %d of %016llx: look %s", slot, chr, guid.c_str());
     SyncSlotNowSEH(chr, slot);
-    RefreshOutfit(chr);
+    RefreshOutfit(chr, slot);
     g_pdSlots[chr].push_back((uint8_t)slot);
 }
 
@@ -1645,7 +1653,7 @@ void ClearSlotLook(uint64_t chr, int slot) {
         if (net_sync::IsRemoteClient()) net_sync::SendOp({ { g.first, g.second }, slot, net_sync::Op::Clear, {}, {} });
     }
     SyncSlotNowSEH(chr, slot);
-    RefreshOutfit(chr);
+    RefreshOutfit(chr, slot);
     g_pdSlots[chr].push_back((uint8_t)slot);
 }
 
@@ -1657,7 +1665,7 @@ void SetSlotHidden(uint64_t chr, int slot, bool hide) {
     g_rev++;
     if (net_sync::IsRemoteClient()) net_sync::SendOp({ { g.first, g.second }, slot, hide ? net_sync::Op::Hide : net_sync::Op::Show, {}, {} });
     Log("slot %d of %016llx: %s", slot, chr, hide ? "hidden" : "shown");
-    RefreshOutfit(chr);
+    RefreshOutfit(chr, slot);
     g_pdSlots[chr].push_back((uint8_t)slot);
 }
 
@@ -1708,7 +1716,7 @@ bool SlotWorn(uint64_t chr, int slot) {
 
 void RefreshSlot(uint64_t chr, int slot) {
     SyncSlotNowSEH(chr, slot);
-    RefreshOutfit(chr);
+    RefreshOutfit(chr, slot);
     g_pdSlots[chr].push_back((uint8_t)slot);
 }
 
@@ -1973,7 +1981,7 @@ void RefreshChanged(std::map<LookKey, Look> const& oldSlots, std::set<LookKey> c
         auto it = live.find(k.first);
         if (it == live.end()) continue;   // not on screen, will be picked up when it's built
         SyncSlotNowSEH(it->second, k.second);
-        RefreshOutfit(it->second);
+        RefreshOutfit(it->second, k.second);
         g_pdSlots[it->second].push_back((uint8_t)k.second);
     }
 }
@@ -2023,30 +2031,6 @@ bool ApplyPeerOp(net_sync::Op const& op, int peer) {
     RefreshChanged(oldSlots, oldHidden);
     return true;
 }
-
-#ifndef SLOTMOG_RELEASE
-// dev: dump equipment types from etypes.txt (one guid per line) for pose_check
-void DumpTypes() {
-    FILE* f = _wfopen((g_dir + L"\\etypes.txt").c_str(), L"r");
-    if (!f) return;
-    char line[128];
-    while (fgets(line, sizeof line, f)) {
-        if (strlen(line) < 36) continue;
-        const Guid g = TypeGuid(line);
-        const uint64_t type[2] = { g.first, g.second };
-        auto r = reinterpret_cast<const uint8_t*(__fastcall*)(const void*)>(g_base + 0xecfb20)(type);
-        if (!r) { Log("etype %.36s none", line); continue; }
-        std::string out;
-        for (int off = 0x1c; off <= 0x38; off += 4) {
-            const uint32_t id = *reinterpret_cast<const uint32_t*>(r + off);
-            auto t = id == 0xFFFFFFFF ? nullptr : FsString(id);
-            out += std::string(" ") + (t && *t ? t : "-");
-        }
-        Log("etype %.36s%s", line, out.c_str());
-    }
-    fclose(f);
-}
-#endif
 
 bool RestoreAllLockedSEH() {
     __try {
@@ -2765,7 +2749,6 @@ void __fastcall hk_ReloadProc(uint8_t* system, void** worldRef) {
             sscanf(c.args.c_str(), "%d %127s", &slot, guid);
             if (c.op == "slot" && slot >= 0 && guid[0]) SetSlotLook(c.h, slot, guid);
             else if (c.op == "unslot" && slot >= 0) ClearSlotLook(c.h, slot);
-            else if (c.op == "etypes") DumpTypes();
             else if (c.op == "clearall") {
                 std::vector<SlotKey> live;
                 for (auto& [k, item] : g_seen) live.push_back(k);
