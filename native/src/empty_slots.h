@@ -22,15 +22,13 @@ struct Callbacks
 {
     FindLooks findLooks;
     uint8_t (*campMode)(void* world, uint64_t character);
-    bool (*heldTwoHanded)(void* world, uint64_t item);         // the item is a weapon that takes both hands
     int (*selectedWeaponSet)(void* world, uint64_t character); // 0 melee, 1 ranged, -1 dunno
     uint32_t (*keptString)(uint32_t& id, const char* text);    // string id, recreated if the string table was rebuilt
     void* (*itemTemplates)(uint64_t item, void** real);        // template shown + its
                                                                // own one. nullptr if the slot is hidden
     bool (*itemType)(void* world, uint64_t item, uint64_t type[2]);
-    bool (*twoHandedType)(const uint64_t type[2]); // a type that always takes both hands
-    // item with another type's look: owner, slot and its real flags
-    bool (*crossmogItem)(const void* equipable, uint64_t* character, uint8_t* slot, uint32_t* weaponFlags);
+    uint32_t (*itemProperties)(void* world, uint64_t item);   // 0 if not a weapon
+    bool (*alternativeGrip)(void* world, uint64_t character); // barbarian rage grip
     // runs after every IterateEquipment call, gets the same callback
     void (*afterEquipmentWalk)(void** world, uint64_t* character, void** functor);
     // type and Weapon Properties of the look on an equipped weapon. false = no look
@@ -44,9 +42,14 @@ void* BuildWorld(void* out, void** world, void* input, void* resources, void* fa
                  void* (*original)(void*, void*, void*, void*, void*, void*));
 bool ShieldTemplate(void* itemTemplate);
 void* RootOf(void* itemTemplate); // or itself
-// 1 = 1H family is really a 2H one, 0 = no, -1 = unknown type
-int TypeTakesBothHands(const uint64_t type[2]);
 void AddPaperdollLook(void* request, uint8_t slot, void* params);
+struct SheetScope
+{ // set while the paperdoll builds a slot
+    SheetScope(void* params, bool raging);
+    ~SheetScope();
+    void* previous;
+    alignas(8) unsigned char storage[32];
+};
 
 // Dyes. Colours come from the item's Dye component (ResolveItemDye). A look should show the dye of the item
 // it came from, not whoever is wearing it, so that read is answered by us while a look is being built.

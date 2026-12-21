@@ -701,7 +701,7 @@ bool FindEmptySlotLooks(void* world, uint64_t chr, empty_slots::Looks& looks) {
     return found;
 }
 
-// types that are always 2H. from the game's table, this list is only for when that fails
+#ifndef SLOTMOG_RELEASE
 Guid TypeGuid(const char* text) {   // string -> raw uuid
     auto hex = [&](int at, int n) { uint64_t v = 0; for (int i = 0; i < n; ++i) { char c = text[at + i];
         v = v * 16 + (c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10); } return v; };
@@ -710,19 +710,28 @@ Guid TypeGuid(const char* text) {   // string -> raw uuid
     return { lo, hi };
 }
 
-bool TwoHandedType(uint64_t const type[2]) {
-    const int known = empty_slots::TypeTakesBothHands(type);   // from the game's own type table (mods' types too)
-    if (known >= 0) return known == 1;
-    static const Guid kTwoHanded[] = {
-        TypeGuid("5e004b79-461d-4617-bb0f-eef0e0ae1232"), TypeGuid("62ff4f7c-0724-43fa-997b-ef0c486a5573"),   // Glaive, Greataxe
-        TypeGuid("4df07ab5-44a3-421e-b4bc-598c49d6cfc8"), TypeGuid("8ac2eb82-8563-4657-8c4c-1507573978d7"),   // Greatclub, Greatsword
-        TypeGuid("98a38628-79fa-4f24-904e-de54f4ef03ae"), TypeGuid("edda8fbb-6456-4514-b3cc-36a2bc674c31"),   // Halberd, HeavyCrossbow
-        TypeGuid("f0953501-75b1-43a3-8699-e2d58fd101e8"), TypeGuid("bf90a760-4f63-416d-969d-0ec12872e8d5"),   // LightCrossbow, Longbow
-        TypeGuid("7c6a4c59-273f-4b9a-b159-bf29f182f46a"), TypeGuid("520bf44f-b723-4e61-8d59-19ba47a7c1ca"),   // Maul, Shortbow
-    };
-    for (Guid const& g : kTwoHanded) if (g.first == type[0] && g.second == type[1]) return true;
-    return false;
+// dev: dump equipment types from etypes.txt (one guid per line) for pose_check
+void DumpTypes() {
+    FILE* f = _wfopen((g_dir + L"\\etypes.txt").c_str(), L"r");
+    if (!f) return;
+    char line[128];
+    while (fgets(line, sizeof line, f)) {
+        if (strlen(line) < 36) continue;
+        const Guid g = TypeGuid(line);
+        const uint64_t type[2] = { g.first, g.second };
+        auto r = At<const uint8_t*(__fastcall*)(const void*)>(AddressId::EquipmentTypeById)(type);
+        if (!r) { Log("etype %.36s none", line); continue; }
+        std::string out;
+        for (int off = 0x1c; off <= 0x38; off += 4) {
+            const uint32_t id = *reinterpret_cast<const uint32_t*>(r + off);
+            auto t = id == 0xFFFFFFFF ? nullptr : FsString(id);
+            out += std::string(" ") + (t && *t ? t : "-");
+        }
+        Log("etype %.36s%s", line, out.c_str());
+    }
+    fclose(f);
 }
+#endif
 
 bool ItemType(void* world, uint64_t item, uint64_t type[2]) {
     auto t = static_cast<Guid*>(GetComponentRaw(world, item, TID_Equipable, 0x18));
@@ -732,32 +741,16 @@ bool ItemType(void* world, uint64_t item, uint64_t type[2]) {
 }
 
 Guid* EquipmentTypeOf(uint64_t item);
-bool LookGripLockedSEH(uint64_t item, uint64_t type[2], uint32_t* flags);
-
-// weaponFlags = the look's Weapon Properties, or the real ones
-bool CrossmogItemLockedSEH(const void* equipable, uint64_t* character, uint8_t* slot, uint32_t* weaponFlags) {
-    __try {
-        for (auto const& [item, a] : g_applied) {
-            if (a.lookType == Guid{} || EquipmentTypeOf(item) != equipable) continue;
-            *character = a.key.first; *slot = static_cast<uint8_t>(a.key.second);
-            uint64_t type[2];
-            if (LookGripLockedSEH(item, type, weaponFlags)) return true;
-            auto weapon = static_cast<uint8_t*>(GetComponentRaw(g_world, item, TID_Weapon, 0x50));
-            *weaponFlags = weapon ? *reinterpret_cast<uint32_t*>(weapon + 0x30) : 0;
-            return true;
-        }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {}
-    return false;
+uint32_t ItemProperties(void* world, uint64_t item) {
+    auto weapon = static_cast<uint8_t*>(GetComponentRaw(world, item, TID_Weapon, 0x50));
+    return weapon ? *reinterpret_cast<uint32_t*>(weapon + 0x30) : 0;
 }
 
-bool CrossmogItem(const void* equipable, uint64_t* character, uint8_t* slot, uint32_t* weaponFlags) {
-    std::lock_guard<std::recursive_mutex> lk(g_mx);
-    return g_world && CrossmogItemLockedSEH(equipable, character, slot, weaponFlags);
-}
-
-bool HeldTwoHanded(void* world, uint64_t item) {
-    uint64_t type[2];
-    return ItemType(world, item, type) && TwoHandedType(type);
+// ForceMainhandAlternativeEquipBones, barbarian rage thing
+uint16_t* g_tidAttributeFlags = nullptr;
+bool AlternativeGrip(void* world, uint64_t chr) {
+    auto flags = static_cast<uint32_t*>(g_tidAttributeFlags ? GetComponentByTid(world, chr, g_tidAttributeFlags, 4) : nullptr);
+    return flags && (*flags & 0x200000);
 }
 
 int SelectedWeaponSet(void* world, uint64_t chr) {   // 0 melee, 1 ranged
@@ -1501,6 +1494,7 @@ bool EquipBuildSwapped(void*& ret, void* out, uint8_t slot, uint64_t* ref, void*
 }
 
 void* __fastcall hk_EquipVisualBuild(void* out, uint8_t slot, uint64_t* ref, void* params, char flag) {
+    empty_slots::SheetScope sheet(params, flag != 0);
     if (ref && ref[0] == NullHandle) {
         void* result = o_EquipVisualBuild(out, slot, ref, params, flag);
         empty_slots::AddPaperdollLook(out, slot, params);
@@ -2771,6 +2765,7 @@ void __fastcall hk_ReloadProc(uint8_t* system, void** worldRef) {
             else if (c.op == "res") ResDumpSEH(slot >= 0 ? (uint32_t)slot : 0, guid[0] ? (uint32_t)strtoul(guid, nullptr, 16) : empty_slots::devLastVisual);
             else if (c.op == "inv") InvDump(c.h);
             else if (c.op == "sndlog") SndLogSEH();
+            else if (c.op == "etypes") DumpTypes();
             else if (c.op == "eqv") EquipmentVisualsSEH(c.h);
             else if (c.op == "loadsave" && guid[0]) LoadSaveSEH(guid);
             else if (c.op == "picker") {
@@ -2893,6 +2888,7 @@ bool Start() {   // false = stay off
     else Log("party ownership: not found!! anyone can edit anyone");
     g_tidDye = reinterpret_cast<uint16_t*>(game_addresses::ComponentTypeId("eoc::item::DyeComponent", &Log));
     g_tidData = reinterpret_cast<uint16_t*>(game_addresses::ComponentTypeId("eoc::DataComponent", &Log));
+    g_tidAttributeFlags = reinterpret_cast<uint16_t*>(game_addresses::ComponentTypeId("eoc::AttributeFlagsComponent", &Log));
     g_tidVisibility = reinterpret_cast<uint16_t*>(game_addresses::ComponentTypeId("ecl::equipment::VisualsVisibilityStateComponent", &Log));
     Log("outfit refresh: %s", g_tidVisibility ? "found" : "not found, using the full reload");
     Log("dye items: %s", g_tidData ? "found" : "not found");
@@ -2971,7 +2967,7 @@ bool Start() {   // false = stay off
         MH_CreateHook(reinterpret_cast<void*>(g_base + 0x17d7a50), (void*)&hk_SaveModsMatch, nullptr);
 #endif
     if (!empty_slots::InstallDyes()) { Log("dyes: hook setup failed"); MH_RemoveHook(MH_ALL_HOOKS); return false; }
-    if (!empty_slots::Install({ &FindEmptySlotLooks, &GetCampMode, &HeldTwoHanded, &SelectedWeaponSet, &KeptString, &ItemTemplates, &ItemType, &TwoHandedType, &CrossmogItem, &AfterEquipmentWalk, &LookGrip, &TemplateWeaponFlags })) {
+    if (!empty_slots::Install({ &FindEmptySlotLooks, &GetCampMode, &SelectedWeaponSet, &KeptString, &ItemTemplates, &ItemType, &ItemProperties, &AlternativeGrip, &AfterEquipmentWalk, &LookGrip, &TemplateWeaponFlags })) {
         Log("empty slots: hook setup failed");
         MH_RemoveHook(MH_ALL_HOOKS);
         return false;
