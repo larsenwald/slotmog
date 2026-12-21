@@ -153,6 +153,34 @@ int main(int argc, char** argv) {
                 // real weapons always show
                 if (main.kind == Kind::Item && (!(ms || main.type.shield) || pose.main.args.drawn != main.drawn)) fail("real main weapon lost");
                 if (off.kind == Kind::Item && (!(os || off.type.shield) || pose.off.args.drawn != off.drawn)) fail("real off weapon lost");
+                // same as two real weapons, if you could hold them
+                Piece rm, ro;
+                const bool sheetHeld = view == View::Sheet && drawn;
+                if (main.kind != Kind::None && (sheetHeld ? mh : ms || main.type.shield)) { rm = main; rm.kind = Kind::Item; rm.worn = false; rm.realType = rm.type; }
+                if (off.kind != Kind::None && (sheetHeld ? oh : os || off.type.shield)) { ro = off; ro.kind = Kind::Item; ro.worn = false; ro.realType = ro.type; }
+                rm.drawn = ro.drawn = drawn != 0;
+                // game moves a lone off hand weapon to the main hand
+                const bool moved = v && drawn && rm.kind == Kind::None && off.kind == Kind::Look && oh && !off.type.shieldStance;
+                if (moved) { rm = ro; ro = {}; }
+                if (view == View::World && drawn) {   // only real items in hands
+                    if (main.kind == Kind::Look) rm = {};
+                    if (off.kind == Kind::Look) ro = {};
+                }
+                const bool stays = rm.kind == Kind::None && ro.kind == Kind::Item;   // see the stance check
+                // no off hand bone = can't be an off hand weapon
+                const bool noOffBone = ro.kind == Kind::Item && (ro.type.offDrawn == NoString || (!ro.type.shield && ro.type.offStowed == NoString));
+                const bool possible = draw < 2 && !noOffBone && !TwoHander(ro) && !(TwoHander(rm) && ro.kind == Kind::Item);
+                if (possible) {
+                    const Args ga = GameArgs(view, rm, ro, false, rage != 0), gb = GameArgs(view, ro, rm, true, rage != 0);
+                    const uint32_t gm = SelectBone(rm.type, ga), go = SelectBone(ro.type, gb);
+                    const bool clash = rm.kind == Kind::Item && ro.kind == Kind::Item && gm == go;   // the game overlaps these itself
+                    if (rm.kind == Kind::Item && !clash && gm != NoString && (moved ? ob : mb) != gm) fail("main not as the real pair");
+                    if (ro.kind == Kind::Item && !stays && !clash && go != NoString && ob != go && gm != NoString) fail("off not as the real pair");
+                    const bool a = rm.kind == Kind::Item, b = ro.kind == Kind::Item;
+                    const uint32_t fm = !a ? NoString : !b && TwoHandGrip(rm) ? rm.type.family2H : rm.type.family1H;
+                    const uint32_t fo = !b ? NoString : !a && TwoHandGrip(ro) ? ro.type.family2H : ro.type.family1H;
+                    if (drawn && !stays && (fm != pose.mainFamily || fo != pose.offFamily)) fail("stance not as the real pair");
+                }
             }
         }
     }

@@ -150,6 +150,12 @@ inline Pose Decide(View view, Piece main, Piece off, bool raging, Bones const& b
         }
         if (pose.main.shown && SelectBone(main.type, pose.main.args) == NoString)
             Rehang(main.type, pose.main, NoString, main.drawn ? bones.rightHand : bones.rightStowed, NoString);
+        // same bone, move the off hand one first
+        if (pose.main.shown && pose.off.shown && main.drawn == off.drawn && !WornOnBody(off.type) && !WornOnBody(main.type) &&
+            BoneOf(main.type, pose.main) == BoneOf(off.type, pose.off)) {
+            const uint32_t left = main.drawn ? bones.leftHand : bones.leftStowed, right = main.drawn ? bones.rightHand : bones.rightStowed;
+            Rehang(off.type, pose.off, BoneOf(main.type, pose.main), left, right);
+        }
     }
 
     // stance (0x141195530)
