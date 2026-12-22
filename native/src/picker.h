@@ -39,10 +39,13 @@ using Logger = void (*)(const char*, ...);
 bool Install(const Callbacks&, Logger);                                                        // MinHook has to be initialised, caller enables hooks. false = feature off
 void Open(uint64_t characterHandle, const char* characterUuid, int slot, int mode = ModeLook); // any thread
 bool Active();
+unsigned SessionCount();                         // changes when a new one opens
 bool Usable();                                   // installed and the property check didn't fail
+bool SheetShows(const char* characterUuid);      // sheet open on this character
 void DevVisibility(const char* name, int value); // dev, -1 clears
 void DevReadProperty(uintptr_t dpStaticVa, const char* name, int size);
-void DevCmdLog(); // dev, logs every command
+void DevTree(const char* name, int depth); // dev
+void DevCmdLog();                          // dev, logs every command
 void Update(uint8_t* widgetManager);
 // dev hot reload: take all our stuff out of the UI. waits up to timeoutMs, true if done
 bool Shutdown(unsigned timeoutMs); // probe build calls this too

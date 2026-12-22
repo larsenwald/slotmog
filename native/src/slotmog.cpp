@@ -1970,7 +1970,7 @@ void ChooseItem(uint64_t chr, int slot, uint64_t itemHandle, std::string const& 
 
 // picker callbacks, UI thread. preview/choose go through the queue. allowed gets asked for every cell so it's cached
 // while the picker is open on one slot
-struct PickCache { uint64_t chr = 0; int slot = -1; int mode = 0; bool worn = false; std::map<std::string, bool> items; };
+struct PickCache { uint64_t chr = 0; int slot = -1; int mode = 0; unsigned session = 0; bool worn = false; std::map<std::string, bool> items; };
 PickCache g_pickCache;
 
 void PickerPreview(uint64_t chr, int slot, uint64_t item, const char* uuid) {
@@ -2022,9 +2022,11 @@ bool PickerAllowed(uint64_t chr, int slot, uint64_t item, const char* uuid) {
     std::lock_guard<std::recursive_mutex> lk(g_mx);
     if (!g_world) return false;
     const int mode = g_pickMode;
-    if (g_pickCache.chr != chr || g_pickCache.slot != slot || g_pickCache.mode != mode) {
+    // new session, clear it. might have a real item in the slot now
+    const unsigned session = picker::SessionCount();
+    if (g_pickCache.chr != chr || g_pickCache.slot != slot || g_pickCache.mode != mode || g_pickCache.session != session) {
         g_pickCache = {};
-        g_pickCache.chr = chr; g_pickCache.slot = slot; g_pickCache.mode = mode; g_pickCache.worn = SlotWorn(chr, slot);
+        g_pickCache.chr = chr; g_pickCache.slot = slot; g_pickCache.mode = mode; g_pickCache.session = session; g_pickCache.worn = SlotWorn(chr, slot);
     }
     char key[64];
     snprintf(key, sizeof key, "%016llx", (unsigned long long)item);
@@ -2973,6 +2975,7 @@ void __fastcall hk_ReloadProc(uint8_t* system, void** worldRef) {
             else if (c.op == "vis" && guid[0]) picker::DevVisibility(guid, slot);
             else if (c.op == "dp" && guid[0]) picker::DevReadProperty((uintptr_t)c.h, guid, slot);
             else if (c.op == "cmdlog") picker::DevCmdLog();
+            else if (c.op == "uitree") picker::DevTree(guid, slot);
             else if (c.op == "mem") { Log("mem %016llx (base %p):", c.h, (void*)g_base); MemSEH(c.h, slot > 0 ? slot : 0x24); }
             else if (c.op == "preview" && slot >= 0) SetPreview(c.h, slot, 0, guid[0] == '-' ? std::string() : std::string(guid));
             else if (c.op == "choose" && slot >= 0 && guid[0]) ChooseItem(c.h, slot, 0, guid);

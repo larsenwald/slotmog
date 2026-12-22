@@ -41,7 +41,8 @@ using GetValueRaw_t = void* (*)(void* object, void* dp, uint32_t size);
 Callbacks cb{};
 Logger log = [](const char*, ...) {};
 bool installed = false;
-std::recursive_mutex mx; // mostly UI thread but Open() can come from anywhere
+std::atomic<unsigned> sessionCount{0}; // bumped per session, read without the lock
+std::recursive_mutex mx;               // mostly UI thread but Open() can come from anywhere
 
 UpdateWidgets_t updateOriginal;
 OpenToolTip_t openToolTipOriginal;
@@ -914,6 +915,7 @@ void StartRequested(uint8_t* manager, const Request& r)
             SetSelectorToggle(p.widget, true);
     }
     session.active = true;
+    ++sessionCount;
     session.chr = r.chr;
     session.slot = r.slot;
     session.chrUuid = r.uuid;
@@ -1309,12 +1311,53 @@ void* CharacterPanelWidget(uint8_t* manager, bool* controller = nullptr)
     return widget;
 }
 
+// Badges show on the sheet and in the trade screen (same slot template). Picker only works on the sheet.
+void* BadgeHost(uint8_t* manager, bool* controller, Component& character)
+{
+    Release(character.ptr);
+    character.ptr = nullptr;
+    if (void* sheet = CharacterPanelWidget(manager, controller))
+    {
+        void* dc = At<Getter>(Id::GetDataContext)(sheet);
+        Component player;
+        if (dc && SheetDataContext(dc, *controller))
+            ReadComponent(dc, "CurrentPlayer", player);
+        if (player.ptr)
+            ReadComponent(player.ptr, "SelectedCharacter", character);
+        return sheet;
+    }
+    void* root = ContentRoot(manager);
+    if (!root || !IsType(root, "Grid"))
+        return nullptr;
+    const uint32_t count = ChildCount(root);
+    for (uint32_t i = 0; i < count && i < 256; ++i)
+    {
+        void* w = Child(root, i);
+        const char* name = w && IsType(w, "ls.UIWidget") ? ElementName(w) : nullptr;
+        if (!name || std::strcmp(name, "Trade") != 0)
+            continue;
+        void* panel = FindNamed(w, "CharacterPanel");
+        void* dc = panel ? At<Getter>(Id::GetDataContext)(panel) : nullptr;
+        if (!dc || !IsType(dc, "ls.Character"))
+            return nullptr;
+        character.ptr = dc;
+        AddRef(dc); // Component releases it
+        *controller = false;
+        return w;
+    }
+    return nullptr;
+}
+
+// who the sheet is showing. menus use it for Change/Dye
+std::string sheetCharacter;
+
 void UpdateBadges(uint8_t* manager)
 {
     if (!kBadges)
         return;
     bool controller = false;
-    void* widget = CharacterPanelWidget(manager, &controller);
+    Component character, equipment;
+    void* widget = BadgeHost(manager, &controller, character);
     if (!widget)
     {
         badgeWidget = nullptr;
@@ -1322,12 +1365,6 @@ void UpdateBadges(uint8_t* manager)
         return;
     }
     // Walks the whole sheet so only a few times a second, except right after opening. Otherwise the badges pop in late.
-    void* dc = At<Getter>(Id::GetDataContext)(widget);
-    Component player, character, equipment;
-    if (dc && SheetDataContext(dc, controller))
-        ReadComponent(dc, "CurrentPlayer", player);
-    if (player.ptr)
-        ReadComponent(player.ptr, "SelectedCharacter", character);
     if (widget != badgeWidget || character.ptr != badgeCharacter)
     {
         badgeWidget = widget;
@@ -1779,7 +1816,8 @@ bool MouseOverPopOut()
 void UpdateHover(uint8_t* manager)
 {
     bool controller = false;
-    void* widget = CharacterPanelWidget(manager, &controller);
+    Component character;
+    void* widget = BadgeHost(manager, &controller, character);
     if (widget != hover.widget)
     {
         DropHover();
@@ -1951,6 +1989,51 @@ void DevCmdLogNow(uint8_t* manager)
     }
     devCmdLog = true;
 }
+// dev: "uitree" lists widgets, "uitree <name> [depth]" dumps one
+struct DevTree
+{
+    bool pending = false;
+    std::string name;
+    int depth = 6;
+} devTree;
+void DevTreeWalk(void* v, int depth, int max, int& lines, void* parentDc)
+{
+    if (!v || depth > max || lines > 900)
+        return;
+    const char* n = ElementName(v);
+    void* dc = At<Getter>(Id::GetDataContext)(v);
+    auto vis = static_cast<int*>(ValuePtr(v, Id::NoesisVisibilityDP, 4));
+    if ((n && *n) || dc != parentDc)
+    {
+        log("picker: tree %*s%s '%s' dc %s vis %d", depth * 2, "", TypeName(v), n ? n : "", dc ? (dc != parentDc ? TypeName(dc) : "=") : "-", vis ? *vis : -1);
+        ++lines;
+    }
+    const uint32_t count = ChildCount(v);
+    for (uint32_t i = 0; i < count && i < 512; ++i)
+        DevTreeWalk(Child(v, i), depth + 1, max, lines, dc);
+}
+void DevTreeNow(uint8_t* manager)
+{
+    devTree.pending = false;
+    void* root = ContentRoot(manager);
+    const uint32_t count = root ? ChildCount(root) : 0;
+    for (uint32_t i = 0; i < count && i < 256; ++i)
+    {
+        void* w = Child(root, i);
+        const char* name = w ? ElementName(w) : nullptr;
+        if (devTree.name.empty())
+        {
+            void* dc = w ? At<Getter>(Id::GetDataContext)(w) : nullptr;
+            auto vis = w ? static_cast<int*>(ValuePtr(w, Id::NoesisVisibilityDP, 4)) : nullptr;
+            log("picker: widget %u %s '%s' dc %s vis %d", i, w ? TypeName(w) : "-", name ? name : "", dc ? TypeName(dc) : "-", vis ? *vis : -1);
+        }
+        else if (name && devTree.name == name)
+        {
+            int lines = 0;
+            DevTreeWalk(w, 0, devTree.depth, lines, nullptr);
+        }
+    }
+}
 struct DevVis
 {
     bool pending = false;
@@ -2035,6 +2118,8 @@ void UpdateInner(uint8_t* manager)
         DevVisibilityNow(manager);
     if (devCmdLogRequest)
         DevCmdLogNow(manager);
+    if (devTree.pending)
+        DevTreeNow(manager);
 #endif
     if (request.pending)
     {
@@ -2054,6 +2139,24 @@ void UpdateInner(uint8_t* manager)
         void* focused = widget && controller ? WidgetComponent(widget, Id::LsWidgetFocusedElementDP, "FocusedElement") : nullptr;
         if (!widget || !controller || (focused && !IsWithin(focused, fade.list)) || ++fade.frames > 300)
             FlushFade();
+    }
+    {
+        bool controller = false;
+        Panel p;
+        std::string shown;
+        if (void* w = CharacterPanelWidget(manager, &controller))
+        {
+            void* dc = At<Getter>(Id::GetDataContext)(w);
+            if (dc && SheetDataContext(dc, controller))
+            {
+                ReadComponent(dc, "CurrentPlayer", p.player);
+                if (p.player.ptr)
+                    ReadComponent(p.player.ptr, "SelectedCharacter", p.character);
+                if (IsType(p.character.ptr, "ls.Character"))
+                    shown = Uuid(p.character.ptr);
+            }
+        }
+        sheetCharacter = shown;
     }
     UpdateBadges(manager);
     UpdateHover(manager);
@@ -2213,6 +2316,10 @@ void Open(uint64_t chr, const char* uuid, int slot, int mode)
     request.mode = mode;
 }
 
+unsigned SessionCount()
+{
+    return sessionCount.load();
+}
 bool Active()
 {
     std::lock_guard<std::recursive_mutex> lk(mx);
@@ -2270,6 +2377,11 @@ bool Usable()
 {
     return installed && verified >= 0;
 }
+bool SheetShows(const char* uuid)
+{
+    std::lock_guard<std::recursive_mutex> lk(mx);
+    return uuid && !sheetCharacter.empty() && _stricmp(sheetCharacter.c_str(), uuid) == 0;
+}
 
 void Update(uint8_t* manager)
 {
@@ -2290,6 +2402,13 @@ void DevCmdLog()
 {
     std::lock_guard<std::recursive_mutex> lk(mx);
     devCmdLogRequest = true;
+}
+void DevTree(const char* name, int depth)
+{
+    std::lock_guard<std::recursive_mutex> lk(mx);
+    devTree.pending = true;
+    devTree.name = name ? name : "";
+    devTree.depth = depth > 0 ? depth : 6;
 }
 void DevReadProperty(uintptr_t dpStatic, const char* name, int size)
 {
