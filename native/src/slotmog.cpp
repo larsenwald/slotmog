@@ -1670,11 +1670,48 @@ bool EquipBuildSwapped(void*& ret, void* out, uint8_t slot, uint64_t* ref, void*
     } __except (EXCEPTION_EXECUTE_HANDLER) { Log("exception in equip visual hook"); return false; }
 }
 
+// cutscene copies. scenes that undress people ask per slot if the item shows but skip empty slots, so our looks stayed
+// on. ask for those too
+using BuildVisualParams_t = void*(__fastcall*)(void* out, uint64_t* entity, void* context, uint8_t slot, uint64_t* item);
+using StandInSlotBuild_t = void*(__fastcall*)(uint64_t* standIn, void* params, uint8_t slot, uint64_t* item, char flag);
+using StandInSlotHidden_t = bool(__fastcall*)(uint64_t* standIn, void* context, uint8_t slot, bool flag);
+BuildVisualParams_t o_BuildVisualParams = nullptr;
+StandInSlotBuild_t o_StandInSlotBuild = nullptr;
+thread_local struct { void* params = nullptr; void* context = nullptr; } t_visualParams;   // last ones built here
+thread_local struct { uint64_t* standIn = nullptr; void* params = nullptr; } t_standInSlot;  // in a stand-in's slot build
+
+void* __fastcall hk_BuildVisualParams(void* out, uint64_t* entity, void* context, uint8_t slot, uint64_t* item) {
+    void* ret = o_BuildVisualParams(out, entity, context, slot, item);
+    t_visualParams = { out, context };
+    return ret;
+}
+
+void* __fastcall hk_StandInSlotBuild(uint64_t* standIn, void* params, uint8_t slot, uint64_t* item, char flag) {
+    auto saved = t_standInSlot;
+    t_standInSlot = { standIn, params };
+    void* ret = o_StandInSlotBuild(standIn, params, slot, item, flag);
+    t_standInSlot = saved;
+    return ret;
+}
+
+bool StandInSlotHiddenSEH(StandInSlotHidden_t hidden, uint64_t* standIn, void* context, uint8_t slot, bool flag) {
+    __try { return hidden(standIn, context, slot, flag); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { Log("stand-in: crashed (slot %u)", slot); return false; }
+}
+
+bool StandInHidesSlot(uint8_t slot, void* params) {
+    if (!params || !t_standInSlot.standIn || t_standInSlot.params != params || t_visualParams.params != params) return false;
+    auto hidden = reinterpret_cast<StandInSlotHidden_t>(game_addresses::Address(AddressId::StandInSlotHidden));
+    if (!hidden) return false;
+    const bool flag = (*(static_cast<uint8_t*>(params) + 0x20) >> 3) & 1;
+    return StandInSlotHiddenSEH(hidden, t_standInSlot.standIn, t_visualParams.context, slot, flag);
+}
+
 void* __fastcall hk_EquipVisualBuild(void* out, uint8_t slot, uint64_t* ref, void* params, char flag) {
     empty_slots::SheetScope sheet(params, flag != 0);
     if (ref && ref[0] == NullHandle) {
         void* result = o_EquipVisualBuild(out, slot, ref, params, flag);
-        empty_slots::AddPaperdollLook(out, slot, params);
+        if (!StandInHidesSlot(slot, params)) empty_slots::AddPaperdollLook(out, slot, params);
         return result;
     }
     if (ref && g_world && HiddenItemLocked(ref[0])) {   // hidden, build as empty
@@ -2496,11 +2533,15 @@ bool AddRowSEH(void* coll, uint8_t* src, int id, const char* text, RowStyle styl
 
 bool IsPanelSlot(int slot);
 
-bool CanChangeAppearance() {
+// Change/Dye need the picker, and that only exists on the character sheet. trade screen/hotbar just get Remove and
+// Hide. DON'T hold g_mx here, this takes the picker lock
+bool CanChangeAppearance(uint64_t chr) {
+    char uuid[37];
+    const bool sheet = g_pickerInstalled && picker::Usable() && PickerCharacterUuid(chr, uuid) && picker::SheetShows(uuid);
 #ifdef SLOTMOG_RELEASE
-    return g_pickerInstalled && picker::Usable();
+    return sheet;
 #else
-    return true;
+    return sheet || !(g_pickerInstalled && picker::Usable());   // dev: old imgui picker
 #endif
 }
 
@@ -2522,14 +2563,14 @@ void AppendSlotRows(MenuBuild const& mb) {
     uint8_t src[0x80];
     memcpy(src, mb.src, sizeof src);
     // same layout as "Send To"
-    const bool change = CanChangeAppearance(), canHide = at.second != 0 && at.second != 16;
+    const bool change = CanChangeAppearance(at.first), canHide = at.second != 0 && at.second != 16;
     if (!change && !hasLook && !canHide) return;
     AddRowSEH(mb.coll, src, MA_Header, "Appearance", RowTitle);
     if (change) AddRowSEH(mb.coll, src, MA_Change, "Change", RowIndented);
     if (hasLook) AddRowSEH(mb.coll, src, MA_Remove, "Remove", RowIndented);
     if (hasLook && change && DyeableSlot(at.second)) AddRowSEH(mb.coll, src, MA_Dye, "Dye", RowIndented);
     if (dyed) AddRowSEH(mb.coll, src, MA_RemoveDye, "Remove Dye", RowIndented);
-    if (canHide) AddRowSEH(mb.coll, src, hidden ? MA_Show : MA_Hide, hidden ? "Show" : "Hide", RowIndented);
+    if (canHide) AddRowSEH(mb.coll, src, hidden ? MA_Show : MA_Hide, hidden ? "Unhide" : "Hide", RowIndented);
 }
 
 void __fastcall hk_MenuPopulate(void* system, void* ctx) {
@@ -2592,7 +2633,8 @@ bool FillEmptySlotMenu(int slot, uint64_t character, uint8_t* player, void* popu
         hidden = g_hidden.count({ guid, slot }) != 0;
     }
     const bool canToggle = (hasLook || hidden) && slot != 0 && slot != 16;
-    if (!CanChangeAppearance() && !hasLook && !canToggle) return false;
+    const bool change = CanChangeAppearance(character);
+    if (!change && !hasLook && !canToggle) return false;
 
     void* collection = player + 0x310;
     void* items = At<void* (*)(void*)>(AddressId::GetTargetActions)(collection);
@@ -2607,14 +2649,14 @@ bool FillEmptySlotMenu(int slot, uint64_t character, uint8_t* player, void* popu
     src[0x7a] = 1;   // enabled
     src[0x7b] = 1;   // 0 = red like stealing
     At<void (*)(void*)>(AddressId::ClearTargetActions)(collection);
-    if (CanChangeAppearance() && !AddRowSEH(collection, src, MA_EmptyChange, "Change Appearance")) EMPTY_FAIL(10);
+    if (change && !AddRowSEH(collection, src, MA_EmptyChange, "Change Appearance")) EMPTY_FAIL(10);
     if (hasLook) AddRowSEH(collection, src, MA_EmptyRemove, "Remove Appearance");
-    if (hasLook && CanChangeAppearance() && DyeableSlot(slot)) AddRowSEH(collection, src, MA_EmptyDye, "Dye Appearance");
+    if (hasLook && change && DyeableSlot(slot)) AddRowSEH(collection, src, MA_EmptyDye, "Dye Appearance");
     if (dyed) AddRowSEH(collection, src, MA_EmptyRemoveDye, "Remove Dye");
     // no point hiding nothing. Show always has to be there though, you can end up hidden with no look if you
     // hide an item and then take it off
     if (canToggle)
-        AddRowSEH(collection, src, hidden ? MA_EmptyShow : MA_EmptyHide, hidden ? "Show" : "Hide");
+        AddRowSEH(collection, src, hidden ? MA_EmptyShow : MA_EmptyHide, hidden ? "Unhide" : "Hide");
     {
         std::lock_guard<std::recursive_mutex> lk(g_mx);
         g_emptyMenuTarget = { character, slot };
@@ -3119,6 +3161,18 @@ bool Start() {   // false = stay off
     for (auto& m : dummyHooks) {
         void* tgt = reinterpret_cast<void*>(game_addresses::Address(m.address));
         if (!tgt || MH_CreateHook(tgt, m.hk, m.orig) != MH_OK) Log("%s: not hooked", m.name);
+    }
+    // optional (needs both), looks stay on in the undressing scenes without it
+    {
+        void* params = reinterpret_cast<void*>(game_addresses::Address(AddressId::BuildVisualParams));
+        void* standIn = reinterpret_cast<void*>(game_addresses::Address(AddressId::StandInSlotBuild));
+        if (!params || !standIn || !game_addresses::Address(AddressId::StandInSlotHidden)
+            || MH_CreateHook(params, (void*)&hk_BuildVisualParams, (void**)&o_BuildVisualParams) != MH_OK
+            || MH_CreateHook(standIn, (void*)&hk_StandInSlotBuild, (void**)&o_StandInSlotBuild) != MH_OK) {
+            if (o_BuildVisualParams) MH_RemoveHook(params);
+            o_BuildVisualParams = nullptr; o_StandInSlotBuild = nullptr;
+            Log("stand-ins: not hooked");
+        }
     }
     if (o_DummySlotVisual && o_DummySlotMask) {
         g_dummyVisualCall = DummyVisualThunk();
