@@ -1104,6 +1104,62 @@ void ThrownStanceForLooks(void* context, uint64_t* character, uint64_t* item, ui
              { originalThrownStance(context, character, item, o); });
 }
 
+struct FoundAnimation
+{
+    void* set;
+    void* animation;
+    uint32_t stance;
+}; // nothing found, no animation
+using FindAnimation = FoundAnimation* (*)(FoundAnimation* out, void* sets, const uint32_t* name, const uint32_t* stance, const uint32_t* slot,
+                                          bool fallback, bool anySlot);
+FindAnimation originalFindAnimation;
+
+// Idle/run/reaction anims only come from the look. If the stance doesn't have one then neither do we,
+// same as a real weapon of that type.
+constexpr const char* kPoseAnimations[] = {
+#include "pose_table.inc"
+};
+bool IsPose(uint32_t name)
+{
+    const char* text = cb.stringText(name);
+    return text && std::binary_search(std::begin(kPoseAnimations), std::end(kPoseAnimations), text,
+                                      [](const char* a, const char* b)
+                                      { return strcmp(a, b) < 0; });
+}
+
+FoundAnimation* FindAnimationForLook(FoundAnimation* out, void* sets, const uint32_t* name, const uint32_t* stance, const uint32_t* slot,
+                                     bool fallback, bool anySlot)
+{
+    FoundAnimation* found = originalFindAnimation(out, sets, name, stance, slot, fallback, anySlot);
+    if (found->animation || !sets || !stance || !realStanceCount)
+        return found;
+    uint32_t real = weapon_pose::NoString;
+    {
+        std::lock_guard<std::mutex> lock(stanceMutex);
+        auto it = realStances.find({sets, *stance});
+        if (it == realStances.end())
+            return found;
+        real = it->second;
+    }
+    if (IsPose(*name))
+        return found;
+    found = originalFindAnimation(out, sets, name, &real, slot, fallback, anySlot);
+#ifndef SLOTMOG_RELEASE
+    if (GetFileAttributesA("slotmog_anim") != INVALID_FILE_ATTRIBUTES)
+    {
+        void* frames[10];
+        const int n = RtlCaptureStackBackTrace(1, 10, frames, nullptr);
+        auto base = reinterpret_cast<uint8_t*>(GetModuleHandleA(nullptr));
+        char line[300];
+        int at = 0;
+        for (int i = 0; i < n; ++i)
+            at += snprintf(line + at, sizeof line - at, " %llx", (unsigned long long)(reinterpret_cast<uint8_t*>(frames[i]) - base + 0x140000000ull));
+        DEV_LOG("missing animation: set %p name %08x stance %08x real %08x %s fb%d any%d:%s", sets, *name, *stance, real, found->animation ? "FOUND" : "none", fallback, anySlot, line);
+    }
+#endif
+    return found;
+}
+
 void ForgetStances()
 {
     std::lock_guard<std::mutex> lock(stanceMutex);
@@ -1121,6 +1177,7 @@ bool InstallStances()
     } hooks[] = {
         {AddressId::PickStance, (void*)&PickStanceForLooks, (void**)&originalPickStance},
         {AddressId::ThrownStance, (void*)&ThrownStanceForLooks, (void**)&originalThrownStance},
+        {AddressId::FindAnimation, (void*)&FindAnimationForLook, (void**)&originalFindAnimation},
     };
     for (auto& h : hooks)
         if (!game_addresses::Address(h.address))
