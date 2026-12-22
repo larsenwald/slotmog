@@ -1364,6 +1364,76 @@ bool LookGrip(uint64_t item, uint64_t type[2], uint32_t* flags) {
     return g_world && LookGripLockedSEH(item, type, flags);
 }
 
+// attack effects
+//
+// spell effects have parts per weapon tag ("longbow", "heavy crossbow"). swap in the look's tags but ONLY while the
+// game checks those, rules read tags too and they need the real weapon. tags added during play stay
+struct TagList { Guid* tags; uint32_t capacity, size; };   // eoc::TagComponent
+struct LookTags { TagList list; Guid tags[64]; };
+thread_local int t_effectCheck = 0;
+thread_local LookTags t_lookTags;
+
+TagList const* TemplateTags(void* tmpl) {   // +8 own tags, @0x50 with parents
+    auto tags = tmpl ? *reinterpret_cast<uint8_t**>(static_cast<uint8_t*>(tmpl) + 8) : nullptr;
+    return tags ? reinterpret_cast<TagList*>(tags + 0x50) : nullptr;
+}
+bool HasTag(TagList const* list, Guid const& tag) {
+    for (uint32_t i = 0; list && list->tags && i < list->size; i++) if (list->tags[i] == tag) return true;
+    return false;
+}
+
+bool LookTagsLockedSEH(uint64_t item, TagList const* real, LookTags& out) {
+    __try {
+        Look const* look = LookForItem(item);
+        if (!look || !look->tmpl || !TypeFollowsLook(EquippedAt(item).second)) return false;
+        TagList const* shown = TemplateTags(look->tmpl);
+        void* ownTemplate = FindTemplate(RealTemplateId(item));
+        if (!shown || !ownTemplate) return false;
+        TagList const* own = TemplateTags(ownTemplate);
+        uint32_t n = 0;
+        for (uint32_t i = 0; shown->tags && i < shown->size; i++) {
+            if (n == _countof(out.tags)) return false;
+            out.tags[n++] = shown->tags[i];
+        }
+        for (uint32_t i = 0; real && real->tags && i < real->size; i++) {
+            if (HasTag(own, real->tags[i]) || HasTag(shown, real->tags[i])) continue;
+            if (n == _countof(out.tags)) return false;
+            out.tags[n++] = real->tags[i];
+        }
+        out.list = { out.tags, n, n };
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+// one side of one part
+using EffectPartMatches_t = bool(__fastcall*)(void* self, void* part, void* info, void* conditions, uint64_t* object);
+EffectPartMatches_t o_EffectPartMatches = nullptr;
+bool __fastcall hk_EffectPartMatches(void* self, void* part, void* info, void* conditions, uint64_t* object) {
+    t_effectCheck++;
+    const bool matches = o_EffectPartMatches(self, part, info, conditions, object);
+    t_effectCheck--;
+    return matches;
+}
+
+// { TagComponent*, ... }
+using TagsOf_t = TagList const**(__fastcall*)(void* world, TagList const** out, uint64_t* entity);
+TagsOf_t o_TagsOf = nullptr;
+TagList const** __fastcall hk_TagsOf(void* world, TagList const** out, uint64_t* entity) {
+    const uint64_t item = *entity;
+    TagList const** found = o_TagsOf(world, out, entity);
+    if (!t_effectCheck || !found) return found;
+    std::lock_guard<std::recursive_mutex> lk(g_mx);
+    if (g_world && world == g_world && LookTagsLockedSEH(item, *found, t_lookTags)) {
+#ifndef SLOTMOG_RELEASE
+        static std::map<uint64_t, uint32_t> told;
+        Look const* look = LookForItem(item);
+        if (look && told[item] != look->id) { told[item] = look->id; Log("effects: item %016llx has its look's tags (%u, its own %u)", item, t_lookTags.list.size, *found ? (*found)->size : 0); }
+#endif
+        *found = &t_lookTags.list;   // read before the next call
+    }
+    return found;
+}
+
 // server stances
 //
 // host also runs the server in this process, own thread, own characters. it times attacks from animations so it needs
@@ -1374,8 +1444,10 @@ std::map<Guid, uint64_t> g_serverCharacters;
 std::map<Guid, int> g_serverStale;             // repick stance -> tries left
 uint64_t g_stanceRev = UINT64_MAX;             // rev we built this from
 
+// wait for the first character (g_seen). frames still run between unloading and loading, and we'd grab a template
+// that's about to be freed
 void PublishStanceLooks() {   // game thread, needs g_mx
-    if (g_stanceRev == g_rev) return;
+    if (g_stanceRev == g_rev || g_seen.empty()) return;
     g_stanceRev = g_rev;
     std::map<LookKey, empty_slots::StanceLook> now;
     for (auto& [key, look] : g_slots) {
@@ -3086,6 +3158,14 @@ bool Start() {   // false = stay off
         MH_CreateHook(reinterpret_cast<void*>(g_base + 0x17d7a50), (void*)&hk_SaveModsMatch, nullptr);
 #endif
     if (!empty_slots::InstallDyes()) { Log("dyes: hook setup failed"); MH_RemoveHook(MH_ALL_HOOKS); return false; }
+    // optional, attack effects
+    void* partMatches = At<void*>(AddressId::EffectPartMatches);
+    void* tagsOf = At<void*>(AddressId::TagsOf);
+    if (!partMatches || !tagsOf || MH_CreateHook(partMatches, (void*)&hk_EffectPartMatches, (void**)&o_EffectPartMatches) != MH_OK ||
+        MH_CreateHook(tagsOf, (void*)&hk_TagsOf, (void**)&o_TagsOf) != MH_OK) {
+        if (partMatches) MH_RemoveHook(partMatches);
+        Log("attack effects: not hooked");
+    }
     // optional, attack timing
     g_tidAnimationSet = At<uint16_t*>(AddressId::TID_AnimationSet);
     bool stances = g_tidAnimationSet && At<void*>(AddressId::RequestServerStanceRefresh) && At<void*>(AddressId::ServerStanceUpdate) &&

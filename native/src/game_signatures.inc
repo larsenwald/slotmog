@@ -166,3 +166,5 @@ SIG(FindAnimation, Direct, 0, 0x03c70540, 2, "48 89 5C 24 08 4C 89 44 24 18 48 8
 SIG(TID_AnimationSet, Rip, 19, 0x06054da0, 2, "66 23 C7 48 8D 54 24 40 66 89 44 24 38 45 33 C9 0F B7 05 ?? ?? ?? ?? 48 8B CB 66 23 C7 66 89 44 24 40 E8 ?? ?? ?? ?? 48 8B 5C 24 30 48 83 C4 20 5F C3 CC")
 SIG(VisualMaterialType, Direct, 0, 0x03ca3990, 2, "41 56 48 83 EC 30 0F B6 81 22 01 00 00 4C 8B F1 84 C0")
 SIG(MaterialTypeName, Direct, 0, 0x03d1f540, 2, "0F B6 C1 83 F8 33 0F 87 ?? ?? ?? ?? 48 8D 15 ?? ?? ?? ?? 8B 8C 82")
+SIG(EffectPartMatches, Direct, 0, 0x01c755f0, 2, "48 89 4C 24 08 53 48 83 EC 30 41 0F B6 40 70 49 8B D9 84 C0 74 05 3A 42 23")
+SIG(TagsOf, Rip, 19, 0x0107d400, 2, "4C 8D 44 24 30 48 89 5C 24 30 48 8D 54 24 40 49 8B CE E8 ?? ?? ?? ?? 48 8B C8")
