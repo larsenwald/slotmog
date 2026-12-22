@@ -12,6 +12,7 @@
 #include <cstring>
 #include <string>
 #include <map>
+#include <tuple>
 #include <unordered_map>
 #include <mutex>
 #include <vector>
@@ -946,7 +947,13 @@ CollectStatusEffects_t o_CollectStatusEffects = nullptr;
 AddEntityStatusEffects_t o_AddEntityStatusEffects = nullptr;
 // real status objects made for the look so the game does the setup. not in any machine. never freed, effects
 // point at them
-std::map<std::pair<uint64_t, uint32_t>, uint8_t*> g_lookStatuses;   // (item, status id)
+std::map<std::tuple<uint64_t, void*, uint32_t>, uint8_t*> g_lookStatuses;   // owner, look template, status id
+
+struct TagList { Guid* tags; uint32_t capacity, size; };   // eoc::TagComponent
+TagList const* TemplateTags(void* tmpl) {   // +8 own tags, @0x50 with parents
+    auto tags = tmpl ? *reinterpret_cast<uint8_t**>(static_cast<uint8_t*>(tmpl) + 8) : nullptr;
+    return tags ? reinterpret_cast<TagList*>(tags + 0x50) : nullptr;
+}
 
 bool ListsStatus(void* tmpl, uint32_t status) {
     auto list = reinterpret_cast<StatusArray*>(static_cast<uint8_t*>(tmpl) + OFF_TemplateStatusList);
@@ -972,18 +979,24 @@ void __fastcall hk_CollectStatusEffects(uint8_t* status, StatusArray* out) {
     o_CollectStatusEffects(status, out);
 }
 
-uint8_t* LookStatus(uint64_t item, uint32_t id) {
-    auto& status = g_lookStatuses[{ item, id }];
+// effects have parts per weapon tag (axe flames, dagger flames...). give it the look's tags
+uint8_t* LookStatus(uint64_t owner, void* look, uint32_t id) {
+    auto& status = g_lookStatuses[{ owner, look, id }];
     if (status) return status;
-    constexpr size_t Size = 0x400;   // the game's is 0x2c8
-    status = static_cast<uint8_t*>(_aligned_malloc(Size, 16));
+    TagList const* tags = TemplateTags(look);
+    const uint32_t count = tags && tags->tags ? tags->size : 0;
+    constexpr size_t Size = 0x400;   // game's is 0x2c8, tags go after
+    status = static_cast<uint8_t*>(_aligned_malloc(Size + count * sizeof(Guid), 16));
     if (!status) return nullptr;
     memset(status, 0, Size);
     At<void*(__fastcall*)(void*)>(AddressId::NewBoostStatus)(status);
-    *reinterpret_cast<uint64_t*>(status + 0x20) = item;
+    *reinterpret_cast<uint64_t*>(status + 0x20) = owner;
     *reinterpret_cast<uint64_t*>(status + 0x28) = NullHandle;        // no real status has this
     *reinterpret_cast<uint32_t*>(status + 0x50) = id;
     (*reinterpret_cast<void(__fastcall***)(void*)>(status))[3](status);   // loads effect, material etc from stats
+    auto own = reinterpret_cast<Guid*>(status + Size);
+    if (count) memcpy(own, tags->tags, count * sizeof(Guid));
+    for (size_t offset : { size_t(0xb8), size_t(0xd0) }) *reinterpret_cast<TagList*>(status + offset) = { own, count, count };
     return status;
 }
 
@@ -995,7 +1008,7 @@ void AddLookEffects(uint64_t item, void** call) {
     auto ids = reinterpret_cast<uint32_t*>(list->data);
     auto effects = static_cast<StatusArray*>(call[4]);
     for (int i = 0; ids && i < list->size; ++i) {
-        uint8_t* status = LookStatus(item, ids[i]);
+        uint8_t* status = LookStatus(item, look->tmpl, ids[i]);
         if (!status) continue;
         const int first = effects->size;
         t_lookStatus = true;
@@ -1030,15 +1043,19 @@ static_assert(sizeof(ModelQueueEntry) == 0x20);
 struct EffectTarget { uint64_t entity; void* world; uint8_t data[0x60]; bool valid; uint8_t pad[7]; };   // the game's (0x78)
 static_assert(offsetof(EffectTarget, valid) == 0x70);
 struct ModelEffects { uint64_t character = 0; uint8_t slot = 0; bool active = false; StatusArray effects{}; };
+constexpr size_t OFF_MachineModels = 0x148;   // model handles, effect arrays after
 constexpr size_t OFF_ModelQueue = 0x148, OFF_ModelQueueSize = 0x154, OFF_SystemWorld = 8;
 constexpr uint8_t ModelTaken = 3;   // unknown op, game skips it
 std::map<uint64_t, ModelEffects> g_modelEffects;   // by model, g_mx
 std::vector<StatusArray> g_spareEffectArrays;      // reuse these
 uint16_t* g_tidEquipmentVisuals = nullptr;          // ecl::EquipmentVisualsComponent (size 0x48)
+uint16_t* g_tidHasDummy = nullptr;                  // ecl::dummy::HasDummyComponent { EntityHandle copy }
 using StatusModelQueue_t = void(__fastcall*)(uint8_t* system, void* context);
 StatusModelQueue_t o_StatusModelQueue = nullptr;
 
-// paperdoll and mirror copies come through the same queue, their slots have their own copies of the models
+// copies of a character (paperdoll, mirror, dialogue) have their own EquipmentVisuals and models. all of them come
+// through the queue. dialogue ones are noted in NoteLookCopy. photo mode copies the running effects instead,
+// see hk_CopyStatusEffects
 std::map<uint64_t, uint64_t> g_lookDummies;   // copy -> character, g_mx
 
 // which empty slot is this model a look for? holder = character or copy
@@ -1066,14 +1083,25 @@ bool LookModelSlot(void* world, uint64_t character, uint64_t model, uint8_t& slo
     return false;
 }
 
+bool EntityAliveIn(void* world, uint64_t entity) {
+    uint64_t ref[2]{ entity, reinterpret_cast<uint64_t>(world) };
+    void* entities = *reinterpret_cast<void**>(static_cast<uint8_t*>(world) + 0x208);
+    return At<bool(__fastcall*)(void*, uint64_t*)>(AddressId::EntityAlive)(entities, ref);
+}
+void NoteLookCopy(uint64_t copy, uint64_t character) {
+    std::lock_guard<std::recursive_mutex> lk(g_mx);
+    void* world = g_world;
+    if (!world || !empty_slots::lookModelsOwned || copy == character) return;
+    std::erase_if(g_lookDummies, [&](auto const& entry) { return !EntityAliveIn(world, entry.first); });   // dead copies
+    g_lookDummies[copy] = character;
+}
+
 void BuildEffectTarget(void* world, uint64_t model, EffectTarget& target) {
     memset(&target, 0, sizeof target);
     target.entity = model;
     target.world = world;
     *reinterpret_cast<uint32_t*>(target.data + 0x50) = 0xFFFFFFFF;
-    uint64_t ref[2]{ model, reinterpret_cast<uint64_t>(world) };
-    void* entities = *reinterpret_cast<void**>(static_cast<uint8_t*>(world) + 0x208);
-    if (!At<bool(__fastcall*)(void*, uint64_t*)>(AddressId::EntityAlive)(entities, ref)) return;   // gone, only detach
+    if (!EntityAliveIn(world, model)) return;   // gone, only detach
     alignas(16) uint8_t built[0x80]{};
     uint64_t handle = model;
     auto data = At<uint8_t*(__fastcall*)(void*, void*, uint64_t*)>(AddressId::StatusEffectTarget)(world, built, &handle);
@@ -1104,7 +1132,7 @@ void AttachModelEffects(void* world, uint64_t model, ModelEffects& record) {
     EffectTarget target;
     BuildEffectTarget(world, model, target);
     for (int i = 0; i < list->size; ++i) {
-        uint8_t* status = LookStatus(record.character, ids[i]);
+        uint8_t* status = LookStatus(record.character, look, ids[i]);
         if (!status) continue;
         const int first = record.effects.size;
         t_lookStatus = true;
@@ -1137,7 +1165,13 @@ void TakeLookModels(uint8_t* system) {
         if (found != g_modelEffects.end() && found->second.character != entry.owner) continue;
         uint8_t slot = 0;
         if (found == g_modelEffects.end()) {
-            if (entry.op == 1 || !LookModelSlot(world, entry.owner, entry.model, slot)) continue;
+            if (entry.op == 1) continue;
+            if (auto copy = static_cast<uint64_t*>(GetComponentByTid(world, entry.owner, g_tidHasDummy, 8));
+                copy && LookModelSlotIn(world, *copy, entry.owner, entry.model, slot)) {   // photo mode copy
+                entry.op = ModelTaken;
+                continue;
+            }
+            if (!LookModelSlot(world, entry.owner, entry.model, slot)) continue;
             ModelEffects record;
             record.character = entry.owner;
             record.slot = slot;
@@ -1167,6 +1201,58 @@ void __fastcall hk_StatusModelQueue(uint8_t* system, void* context) {
         TakeLookModelsSEH(system);
     }
     o_StatusModelQueue(system, context);
+}
+
+// photo mode freezes the world so new effects would never move. the game copies the running ones over from the
+// machines, ours aren't in one, so fake a machine with just this model
+using CopyStatusEffects_t = void(__fastcall*)(void* source, void** context, uint64_t* character, void* out);
+CopyStatusEffects_t o_CopyStatusEffects = nullptr;
+void CopyModelEffectsSEH(void* world, uint64_t character, void* out) {
+    __try {
+        for (auto& [model, record] : g_modelEffects) {
+            uint8_t slot = 0;
+            if (record.character != character || record.effects.size <= 0 || !LookModelSlotIn(world, character, character, model, slot)) continue;
+            // HashMap<EntityHandle model, Array<effect>> at +0x128. one bucket, one entry
+            int32_t bucket = 0, next = -1;
+            uint64_t entity = model, holder = character;
+            alignas(16) uint8_t machine[0x400]{};
+            *reinterpret_cast<int32_t**>(machine + 0x128) = &bucket;
+            *reinterpret_cast<int32_t*>(machine + 0x130) = 1;
+            *reinterpret_cast<int32_t**>(machine + 0x138) = &next;
+            *reinterpret_cast<uint64_t**>(machine + OFF_MachineModels) = &entity;
+            *reinterpret_cast<int32_t*>(machine + OFF_MachineModels + 8) = 1;
+            *reinterpret_cast<int32_t*>(machine + OFF_MachineModels + 0xc) = 1;
+            *reinterpret_cast<StatusArray**>(machine + OFF_MachineModels + 0x10) = &record.effects;
+            At<void(__fastcall*)(void**, void*, uint64_t*, uint64_t*)>(AddressId::CopyModelEffects)(&out, machine, &holder, &entity);
+#ifndef SLOTMOG_RELEASE
+            Log("effects: slot %u of %016llx, %d carried over to its copy", record.slot, character, record.effects.size);
+#endif
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { Log("effects: crashed (copy)"); }
+}
+void __fastcall hk_CopyStatusEffects(void* source, void** context, uint64_t* character, void* out) {
+    o_CopyStatusEffects(source, context, character, out);
+    std::lock_guard<std::recursive_mutex> lk(g_mx);
+    if (!g_modelEffects.empty() && *context == g_world) CopyModelEffectsSEH(*context, *character, out);
+}
+
+// some effects only start on update because the model wasn't loaded yet. run ours along with the character's machine
+using StatusMachineUpdate_t = void(__fastcall*)(uint8_t* machine, void* time);
+StatusMachineUpdate_t o_StatusMachineUpdate = nullptr;
+void UpdateModelEffectsSEH(uint64_t character, void* time) {
+    __try {
+        for (auto& [model, record] : g_modelEffects) {
+            if (record.character != character) continue;
+            uint64_t entity = model;
+            for (int e = 0; e < record.effects.size; ++e)
+                (*reinterpret_cast<void(__fastcall***)(void*, uint64_t*, void*)>(record.effects.data[e]))[1](record.effects.data[e], &entity, time);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { Log("effects: crashed (update)"); }
+}
+void __fastcall hk_StatusMachineUpdate(uint8_t* machine, void* time) {
+    o_StatusMachineUpdate(machine, time);
+    std::lock_guard<std::recursive_mutex> lk(g_mx);
+    if (!g_modelEffects.empty()) UpdateModelEffectsSEH(*reinterpret_cast<uint64_t*>(machine + OFF_MachineOwner), time);
 }
 
 // sounds
@@ -1368,15 +1454,10 @@ bool LookGrip(uint64_t item, uint64_t type[2], uint32_t* flags) {
 //
 // spell effects have parts per weapon tag ("longbow", "heavy crossbow"). swap in the look's tags but ONLY while the
 // game checks those, rules read tags too and they need the real weapon. tags added during play stay
-struct TagList { Guid* tags; uint32_t capacity, size; };   // eoc::TagComponent
 struct LookTags { TagList list; Guid tags[64]; };
 thread_local int t_effectCheck = 0;
 thread_local LookTags t_lookTags;
 
-TagList const* TemplateTags(void* tmpl) {   // +8 own tags, @0x50 with parents
-    auto tags = tmpl ? *reinterpret_cast<uint8_t**>(static_cast<uint8_t*>(tmpl) + 8) : nullptr;
-    return tags ? reinterpret_cast<TagList*>(tags + 0x50) : nullptr;
-}
 bool HasTag(TagList const* list, Guid const& tag) {
     for (uint32_t i = 0; list && list->tags && i < list->size; i++) if (list->tags[i] == tag) return true;
     return false;
@@ -1711,7 +1792,11 @@ void* __fastcall hk_EquipVisualBuild(void* out, uint8_t slot, uint64_t* ref, voi
     empty_slots::SheetScope sheet(params, flag != 0);
     if (ref && ref[0] == NullHandle) {
         void* result = o_EquipVisualBuild(out, slot, ref, params, flag);
-        if (!StandInHidesSlot(slot, params)) empty_slots::AddPaperdollLook(out, slot, params);
+        if (!StandInHidesSlot(slot, params)) {
+            if (params && t_standInSlot.standIn && t_standInSlot.params == params)   // starts with its entity
+                NoteLookCopy(t_standInSlot.standIn[0], *reinterpret_cast<uint64_t*>(static_cast<uint8_t*>(params) + 0x28));
+            empty_slots::AddPaperdollLook(out, slot, params);
+        }
         return result;
     }
     if (ref && g_world && HiddenItemLocked(ref[0])) {   // hidden, build as empty
@@ -3205,9 +3290,19 @@ bool Start() {   // false = stay off
     }
     // optional, no effects on empty slots without it
     g_tidEquipmentVisuals = reinterpret_cast<uint16_t*>(game_addresses::ComponentTypeId("class ecl::EquipmentVisualsComponent", &Log));
-    empty_slots::lookModelsOwned = effects && g_tidEquipmentVisuals && At<void*>(AddressId::EntityAlive) &&
+    g_tidHasDummy = reinterpret_cast<uint16_t*>(game_addresses::ComponentTypeId("ecl::dummy::HasDummyComponent", &Log));
+    empty_slots::lookModelsOwned = effects && g_tidEquipmentVisuals && g_tidHasDummy && At<void*>(AddressId::EntityAlive) &&
         At<void*>(AddressId::StatusEffectTarget) && At<void*>(AddressId::StatusModelQueue) &&
-        MH_CreateHook(At<void*>(AddressId::StatusModelQueue), (void*)&hk_StatusModelQueue, (void**)&o_StatusModelQueue) == MH_OK;
+        At<void*>(AddressId::StatusMachineUpdate) && At<void*>(AddressId::CopyStatusEffects) && At<void*>(AddressId::CopyModelEffects);
+    struct { AddressId address; void* hk; void** orig; } modelHooks[] = {
+        { AddressId::StatusModelQueue, (void*)&hk_StatusModelQueue, (void**)&o_StatusModelQueue },
+        { AddressId::StatusMachineUpdate, (void*)&hk_StatusMachineUpdate, (void**)&o_StatusMachineUpdate },
+        { AddressId::CopyStatusEffects, (void*)&hk_CopyStatusEffects, (void**)&o_CopyStatusEffects },
+    };
+    if (empty_slots::lookModelsOwned) {
+        for (auto& m : modelHooks) empty_slots::lookModelsOwned = empty_slots::lookModelsOwned && MH_CreateHook(At<void*>(m.address), m.hk, m.orig) == MH_OK;
+        if (!empty_slots::lookModelsOwned) for (auto& m : modelHooks) MH_RemoveHook(At<void*>(m.address));
+    }
     if (!empty_slots::lookModelsOwned) Log("effects: none on empty slots");
 #ifndef SLOTMOG_RELEASE
     empty_slots::SetLog(&Log);
