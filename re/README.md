@@ -11,5 +11,6 @@ needs pefile, capstone, numpy
 
 callers.py and gref.py are written by Claude, I needed something that finds callers without waiting for Ghidra.
 bgdis.py and sig.py are mine (L). ai/ is answers we got from Claude when we were stuck. Check them before you use them, two out of two were partly wrong.
+I asked Codex about the pose stuff a few times too but nothing from that was worth keeping.
 
 sig.py prints the SIG( line for an address, paste it into game_signatures.inc.
