@@ -3086,6 +3086,12 @@ bool Start() {   // false = stay off
         MH_CreateHook(reinterpret_cast<void*>(g_base + 0x17d7a50), (void*)&hk_SaveModsMatch, nullptr);
 #endif
     if (!empty_slots::InstallDyes()) { Log("dyes: hook setup failed"); MH_RemoveHook(MH_ALL_HOOKS); return false; }
+    // optional, attack timing
+    g_tidAnimationSet = At<uint16_t*>(AddressId::TID_AnimationSet);
+    bool stances = g_tidAnimationSet && At<void*>(AddressId::RequestServerStanceRefresh) && At<void*>(AddressId::ServerStanceUpdate) &&
+        MH_CreateHook(At<void*>(AddressId::ServerStanceUpdate), (void*)&hk_ServerStanceUpdate, (void**)&o_ServerStanceUpdate) == MH_OK;
+    if (stances && !empty_slots::InstallStances()) { stances = false; MH_RemoveHook(At<void*>(AddressId::ServerStanceUpdate)); }
+    if (!stances) Log("stances: not hooked");
     if (!empty_slots::Install({ &FindEmptySlotLooks, &GetCampMode, &SelectedWeaponSet, &KeptString, &ItemTemplates, &ItemType, &ItemProperties, &AlternativeGrip, &AfterEquipmentWalk, &LookGrip, &TemplateWeaponFlags,
                                 &ServerLook, &AnimationSetOf, &StancePicked, [](uint32_t id) { return FsString(id); } })) {
         Log("empty slots: hook setup failed");

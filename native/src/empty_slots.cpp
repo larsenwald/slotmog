@@ -1111,6 +1111,28 @@ void ForgetStances()
     realStanceCount = 0;
 }
 
+bool InstallStances()
+{
+    struct
+    {
+        AddressId address;
+        void* hook;
+        void** original;
+    } hooks[] = {
+        {AddressId::PickStance, (void*)&PickStanceForLooks, (void**)&originalPickStance},
+        {AddressId::ThrownStance, (void*)&ThrownStanceForLooks, (void**)&originalThrownStance},
+    };
+    for (auto& h : hooks)
+        if (!game_addresses::Address(h.address))
+            return false;
+    for (auto& h : hooks)
+        stancesReady = MH_CreateHook(Game<void*>(h.address), h.hook, h.original) == MH_OK && (stancesReady || &h == hooks);
+    if (!stancesReady)
+        for (auto& h : hooks)
+            MH_RemoveHook(Game<void*>(h.address));
+    return stancesReady;
+}
+
 bool Install(const Callbacks& callbacks)
 {
     cb = callbacks;
