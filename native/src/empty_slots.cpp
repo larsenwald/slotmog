@@ -589,14 +589,16 @@ void PutWorldRequest(void* map, uint8_t slot, VisualRequest& request)
     Game<CopyVisuals>(AddressId::MoveVisualRequest)(&entry, &request); // move engine arrays
 }
 
-void SubmitWorldRequest(void* out, void* input, void* resources, uint64_t character, void* slots, VisualRequest& request,
+void SubmitWorldRequest(void* out, void* input, void* resources, void* slots, VisualRequest& request,
                         uint8_t slot, uint64_t item = NullItem)
 { // item the model belongs to, can be null
     auto resource = Field<uint32_t>(resources, 0);
     Game<SetFixedString>(AddressId::AssignFixedString)(&Field<uint32_t>(&request, 0x18), &resource);
-    Field<uint64_t>(&request, 0x20) = character;
+    // The body being dressed, or its copy in photo mode
+    // scenes. Cloth collides with this one.
+    Field<uint64_t>(&request, 0x20) = Field<uint64_t>(input, 0x80);
     Field<uint64_t>(&request, 0x48) = item;
-    Field<uint16_t>(&request, 0x50) = 0x1d;
+    Field<uint16_t>(&request, 0x50) = IsWeaponSlot(slot) ? 0x21d : 0x1d; // same flag real weapons get
     uint8_t& visualFlags = Field<uint8_t>(&request, 0x53);
     visualFlags = (visualFlags & 0xe5) | 2;
     if (!Field<void*>(input, 0x60))
@@ -699,7 +701,7 @@ void AddWorldLooks(void* out, void* world, void* input, void* resources, const W
     }
     auto submit = [&](VisualRequest& request, uint8_t slot, uint64_t item = NullItem)
     {
-        SubmitWorldRequest(out, input, resources, character, slots, request, slot, item);
+        SubmitWorldRequest(out, input, resources, slots, request, slot, item);
     };
     if (hideOtherSet)
     {
