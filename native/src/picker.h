@@ -33,6 +33,8 @@ struct Callbacks
     bool (*lookName)(uint64_t characterHandle, int slot, char* out, size_t size);
     // name for the cell label
     bool (*itemName)(uint64_t itemHandle, const char* itemUuid, char* out, size_t size);
+    // what you'd get from picking this. same result = only shown once
+    bool (*itemLook)(uint64_t characterHandle, int slot, uint64_t itemHandle, const char* itemUuid, char* out, size_t size);
 };
 
 using Logger = void (*)(const char*, ...);

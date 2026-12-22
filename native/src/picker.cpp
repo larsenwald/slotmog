@@ -597,11 +597,17 @@ void* NewListLike(void* model)
     return p;
 }
 
-// Our own item list for the pop-out: party inventory, bags and camp chests that fit the slot.
+// Our own item list for the pop-out: all packs, bags and camp chests that fit the slot.
 // The game's list is filtered by slot type and right after opening it can still have the whole inventory in it.
-void AddInventories(void* owner, std::vector<void*>& out, std::set<std::string>& seen, int depth = 0);
+// Duplicates only show once, carried stuff first.
+struct Seen
+{
+    std::set<std::string> items, looks;
+    size_t copies = 0;
+};
+void AddInventories(void* owner, std::vector<void*>& out, Seen& seen, int depth = 0);
 // bags in bags too, most camp chests are just bags
-void AddSlots(void* inventory, std::vector<void*>& out, std::set<std::string>& seen, int depth = 0)
+void AddSlots(void* inventory, std::vector<void*>& out, Seen& seen, int depth = 0)
 {
     Component slots;
     if (inventory && IsType(inventory, "ls.VMInventory"))
@@ -615,19 +621,26 @@ void AddSlots(void* inventory, std::vector<void*>& out, std::set<std::string>& s
         std::string uuid = item.ptr && IsType(item.ptr, "ls.VMItem") ? Uuid(item.ptr) : std::string();
         if (!uuid.empty() && depth < 3)
             AddInventories(item.ptr, out, seen, depth + 1); // bag
-        const uint64_t handle = uuid.empty() || seen.count(uuid) ? 0 : ItemHandle(item.ptr);
+        const uint64_t handle = uuid.empty() || seen.items.count(uuid) ? 0 : ItemHandle(item.ptr);
         if (handle && cb.allowed && cb.allowed(session.chr, session.slot, handle, uuid.c_str()))
         {
             session.handles[uuid] = handle;
-            seen.insert(uuid);
-            out.push_back(slot);
+            seen.items.insert(uuid);
+            char look[128];
+            if (!cb.itemLook || !cb.itemLook(session.chr, session.slot, handle, uuid.c_str(), look, sizeof look) || seen.looks.insert(look).second)
+                out.push_back(slot);
+            else
+            {
+                ++seen.copies;
+                Release(slot);
+            }
         }
         else
             Release(slot);
     }
 }
 // owner.Inventories
-void AddInventories(void* owner, std::vector<void*>& out, std::set<std::string>& seen, int depth)
+void AddInventories(void* owner, std::vector<void*>& out, Seen& seen, int depth)
 {
     Component inventories;
     if (owner)
@@ -648,7 +661,7 @@ void BuildSourceList(Panel& p)
         return;
     session.sourceBuilt = true;
     std::vector<void*> slots; // retained
-    std::set<std::string> seen;
+    Seen seen;
     Component party;
     ReadComponent(p.player.ptr, "PartyInventory", party);
     AddSlots(party.ptr, slots, seen);
@@ -710,9 +723,9 @@ void BuildSourceList(Panel& p)
     SetAnimated(session.list, ItemsSourceDP, &list); // passed by address of the pointer
     session.itemsSource = list;
     log("picker: %zu looks (%zu carried: %zu in the party view, %zu more from %zu party and %zu from %zu camp characters; "
-        "%zu in %d camp chests)",
+        "%zu in %d camp chests; %zu more copies left out)",
         slots.size(), carried, own, found[0], people[0], found[1], people[1], slots.size() - carried,
-        chestCount);
+        chestCount, seen.copies);
 }
 
 void* CommandInterface(void* dc, const char* name)

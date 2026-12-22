@@ -649,6 +649,7 @@ bool PickerAllowed(uint64_t chr, int slot, uint64_t item, const char* uuid);
 int PickerSlotState(uint64_t chr, int slot);
 bool PickerLookName(uint64_t chr, int slot, char* out, size_t size);
 bool PickerItemName(uint64_t item, const char* uuid, char* out, size_t size);
+bool PickerItemLook(uint64_t chr, int slot, uint64_t item, const char* uuid, char* out, size_t size);
 void PickerPreviewCb(uint64_t chr, int slot, uint64_t item, const char* uuid) { PickerPreview(chr, slot, item, uuid); }
 void PickerChooseCb(uint64_t chr, int slot, uint64_t item, const char* uuid) { PickerChoose(chr, slot, item, uuid); }
 bool PickerAllowedCb(uint64_t chr, int slot, uint64_t item, const char* uuid) { return PickerAllowed(chr, slot, item, uuid); }
@@ -2091,8 +2092,8 @@ void ChooseItem(uint64_t chr, int slot, uint64_t itemHandle, std::string const& 
 }
 
 // picker callbacks, UI thread. preview/choose go through the queue. allowed gets asked for every cell so it's cached
-// while the picker is open on one slot
-struct PickCache { uint64_t chr = 0; int slot = -1; int mode = 0; unsigned session = 0; bool worn = false; std::map<std::string, bool> items; };
+// per session. empty string = not allowed
+struct PickCache { uint64_t chr = 0; int slot = -1; int mode = 0; unsigned session = 0; bool worn = false; std::map<std::string, std::string> items; };
 PickCache g_pickCache;
 
 void PickerPreview(uint64_t chr, int slot, uint64_t item, const char* uuid) {
@@ -2140,9 +2141,9 @@ bool PickerItemName(uint64_t item, const char* uuid, char* out, size_t size) {
     return true;
 }
 
-bool PickerAllowed(uint64_t chr, int slot, uint64_t item, const char* uuid) {
+std::string PickedLook(uint64_t chr, int slot, uint64_t item, const char* uuid) {
     std::lock_guard<std::recursive_mutex> lk(g_mx);
-    if (!g_world) return false;
+    if (!g_world) return {};
     const int mode = g_pickMode;
     // new session, clear it. might have a real item in the slot now
     const unsigned session = picker::SessionCount();
@@ -2156,14 +2157,26 @@ bool PickerAllowed(uint64_t chr, int slot, uint64_t item, const char* uuid) {
     if (auto it = g_pickCache.items.find(k); it != g_pickCache.items.end()) return it->second;
     CarriedItem c;
     empty_slots::Dye dye;
-    bool ok = mode == picker::ModeDye ? item && DyeOfItemSEH(item, dye) :
-        PickedItemSEH(item, uuid, c) && !LookIdOf(c).empty() && ui::Fits(slot, { c.slot, {}, c.name, c.weapon, c.weaponFlags, c.shield }, g_pickCache.worn);
+    std::string look;
+    if (mode == picker::ModeDye) {
+        if (item && DyeOfItemSEH(item, dye)) {
+            char hex[40];
+            snprintf(hex, sizeof hex, "+%016llx%016llx", (unsigned long long)dye.lo, (unsigned long long)dye.hi);
+            look = hex;
+        }
+    } else if (PickedItemSEH(item, uuid, c) && ui::Fits(slot, { c.slot, {}, c.name, c.weapon, c.weaponFlags, c.shield }, g_pickCache.worn)) look = LookIdOf(c);
 #ifndef SLOTMOG_RELEASE
     if (c.shield || slot == 4) Log("TRACE pick slot %d: %s shield=%d weapon=%d fits=%d asWeaponShield=%d", slot, c.name.c_str(), c.shield, c.weapon, ui::Fits(slot, { c.slot, {}, c.name, c.weapon, c.weaponFlags, c.shield }, g_pickCache.worn),
         ui::Fits(slot, { 3, {}, c.name, true, c.weaponFlags, empty_slots::ShieldTemplate(FindTemplate(c.templateId)) }, g_pickCache.worn));
 #endif
-    g_pickCache.items[k] = ok;
-    return ok;
+    return g_pickCache.items[k] = look;
+}
+bool PickerAllowed(uint64_t chr, int slot, uint64_t item, const char* uuid) { return !PickedLook(chr, slot, item, uuid).empty(); }
+bool PickerItemLook(uint64_t chr, int slot, uint64_t item, const char* uuid, char* out, size_t size) {
+    const std::string look = PickedLook(chr, slot, item, uuid);
+    if (!size || look.empty()) return false;
+    snprintf(out, size, "%s", look.c_str());
+    return true;
 }
 
 // by uuid, only ones we've seen this session
@@ -3337,7 +3350,7 @@ bool Start() {   // false = stay off
     }
     if (!net_sync::Install({ &CaptureLooks, &ApplyHostList, &ApplyPeerOp, &EditableBy, &ApplyEditable, &Log }, g_dir))
         Log("net: co-op sync unavailable");
-    g_pickerInstalled = picker::Install({ &PickerPreviewCb, &PickerChooseCb, &PickerAllowedCb, &PickerSlotState, &PickerLookName, &PickerItemName }, &Log);
+    g_pickerInstalled = picker::Install({ &PickerPreviewCb, &PickerChooseCb, &PickerAllowedCb, &PickerSlotState, &PickerLookName, &PickerItemName, &PickerItemLook }, &Log);
     // old imgui panel, not installed anymore
 #if defined(SLOTMOG_NOESIS_PROBE) && !defined(SLOTMOG_RELEASE)
     noesis_probe::Install(&Log);
