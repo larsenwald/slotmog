@@ -1,3 +1,7 @@
+next (not in yet)
+- badges + menu on the party screen (tab)
+- footsteps sound like the look
+
 0.9.1-beta
 - vulkan
 - weapon sounds and effects match the look

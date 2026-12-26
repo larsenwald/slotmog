@@ -1,3 +1,2 @@
 - actually delete the old imgui panel, ui.cpp is mostly dead code now
-- shield looks on an empty hand, no idea where to put them when they're away
 - dev commands still have hardcoded addresses, will break on new patch or version
