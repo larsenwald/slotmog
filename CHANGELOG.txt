@@ -1,7 +1,11 @@
 0.9.1-beta
 - vulkan
 - weapon sounds and effects match the look
+- weapon poses redone, attacks are timed to the look's weapon
 - level up and mirror show your looks
+- photo mode, cutscenes, cloaks
+- badges on the trade screen
+- no more duplicates in the list
 - fixed looks turning into something else after changing mods
 - fixed wrong player's characters after rejoining
 
